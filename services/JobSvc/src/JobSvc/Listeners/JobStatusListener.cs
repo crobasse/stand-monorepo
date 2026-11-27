@@ -11,6 +11,7 @@ public sealed partial class JobStatusListener : BackgroundService
     private readonly INpgsqlConnectionFactory _connFactory;
     private readonly ChannelWriter<StatusUpdate> _writer;
     private readonly ILogger<JobStatusListener> _logger;
+    private volatile bool _isListening;
 
     private static readonly JsonSerializerOptions DeserializeOptions = new()
     {
@@ -26,6 +27,8 @@ public sealed partial class JobStatusListener : BackgroundService
         _writer = writer;
         _logger = logger;
     }
+
+    public bool IsListening => _isListening;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -44,7 +47,8 @@ public sealed partial class JobStatusListener : BackgroundService
                 await using var cmd = new NpgsqlCommand("LISTEN job_status", conn);
                 await cmd.ExecuteNonQueryAsync(stoppingToken);
 
-                delay = TimeSpan.FromSeconds(1); // reset backoff after successful connect
+                _isListening = true;
+                delay = TimeSpan.FromSeconds(1);
                 LogListening(_logger);
 
                 while (!stoppingToken.IsCancellationRequested)
@@ -52,14 +56,17 @@ public sealed partial class JobStatusListener : BackgroundService
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
+                _isListening = false;
                 return;
             }
             catch (Exception ex)
             {
-                LogConnectionLost(_logger, ex, delay.TotalSeconds);
+                _isListening = false;
+                TimeSpan wait = delay + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 500));
+                LogConnectionLost(_logger, ex, wait.TotalSeconds);
                 try
                 {
-                    await Task.Delay(delay, stoppingToken);
+                    await Task.Delay(wait, stoppingToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -93,7 +100,7 @@ public sealed partial class JobStatusListener : BackgroundService
     [LoggerMessage(Level = LogLevel.Information, Message = "JobStatusListener connected, listening to 'job_status'.")]
     private static partial void LogListening(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "JobStatusListener connection lost. Reconnecting in {Delay}s...")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "JobStatusListener connection lost. Reconnecting in {Delay:0.##}s...")]
     private static partial void LogConnectionLost(ILogger logger, Exception ex, double delay);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Notification received for job {JobId}: {Status}.")]
