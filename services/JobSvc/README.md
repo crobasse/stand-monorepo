@@ -1,91 +1,50 @@
 # job-svc
 
-ASP.NET Core .NET 8 minimal API that manages print jobs: creation, status tracking via SSE, RabbitMQ messaging and photo listing from MinIO.
+ASP.NET Core .NET 8 minimal API that manages print jobs: creation, status tracking via PostgreSQL `LISTEN/NOTIFY` + SSE, RabbitMQ messaging, stuck-job recovery watchdog, and photo listing/presigning from S3 (RustFS / MinIO).
 
-## Role in the architecture
+## Endpoints
 
-```mermaid
-flowchart LR
-    frontend["Frontend"]
-    jobsvc["job-svc\n(Minimal API)"]
-    rabbit["RabbitMQ\nphotostand exchange"]
-    crdb["CockroachDB\njobs / job_photos"]
-    minio["MinIO\nphotos/low/"]
-    printsvc["print-svc"]
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/health` | Liveness probe (`200 OK`) |
+| `GET` | `/ready` | Readiness probe checking PostgreSQL, RabbitMQ, S3 bucket and `LISTEN` listener (`200` / `503`) |
+| `POST` | `/jobs` | Create a print job (validates `full/*.jpg`, copy count `1..100`, `ticketNumber >= 1`) |
+| `GET` | `/jobs` | Paginated list of non-archived jobs (`status`, `limit` 1..100, `offset`, `sort=status`) |
+| `GET` | `/jobs/{jobId}` | Job details with ordered photos, presigned `url` and `thumbnailUrl` (`low/`) |
+| `PATCH` | `/jobs/{jobId}/archive` | Archive a job and broadcast status update via `pg_notify` |
+| `GET` | `/jobs/{jobId}/stream` | Real-time SSE status stream with 15s keepalive heartbeats |
+| `GET` | `/photos` | Paginated `low/` photos ordered by `LastModified` DESC with presigned URLs |
 
-    frontend -->|POST /jobs| jobsvc
-    frontend -->|GET /jobs/stream SSE| jobsvc
-    frontend -->|GET /photos| jobsvc
-    jobsvc -->|publish print.jobs| rabbit
-    jobsvc -->|read/write| crdb
-    jobsvc -->|list + presign| minio
-    rabbit -->|print.status| jobsvc
-    rabbit --> printsvc
-```
-
-## Requirements
-
-- .NET 8 SDK for local development
-- Docker for running via container
-- CockroachDB, RabbitMQ and MinIO accessible on the network
+Swagger UI is enabled **in `Development` only** (`/`).
 
 ## Configuration
 
-Create an `appsettings.local.json` file at the root (not committed), or use environment variables with `__` as section separator:
+Create `appsettings.local.json` (gitignored, loaded before environment variables) or set environment variables using `__` as section separator:
 
 ```json
 {
-  "Logging": {
-    "LogLevel": {
-      "Default": "Information"
-    }
-  },
   "ConnectionStrings": {
-    "CockroachDb": "Host=localhost;Port=26257;Database=photostand;Username=root;SSL Mode=Disable"
+    "Postgres": "Host=localhost;Port=5432;Database=photostand;Username=photostand;Password=<POSTGRES_PASSWORD>"
   },
   "RabbitMq": {
-    "Uri": "amqp://guest:guest@localhost:5672"
+    "Uri": "amqp://photostand:<RABBITMQ_PASS>@localhost:5672"
   },
   "MinIO": {
     "Endpoint": "localhost:9000",
-    "AccessKey": "minioadmin",
-    "SecretKey": "minioadmin",
+    "PublicEndpoint": "localhost",
+    "AccessKey": "photostand",
+    "SecretKey": "<S3_SECRET_KEY>",
     "UseSSL": false,
-    "Bucket": "photostand"
+    "Bucket": "photostand",
+    "RequestTimeoutSeconds": 15,
+    "PresignedUrlExpirySeconds": 3600
   }
 }
 ```
 
-## Run with Docker
-
-```bash
-docker pull ghcr.io/association-ephemere/job-svc:latest
-```
-
-```bash
-docker run \
-  -e ConnectionStrings__CockroachDb="Host=<host>;Port=26257;Database=photostand;Username=root;SSL Mode=Disable" \
-  -e RabbitMq__Uri="amqp://guest:guest@<host>:5672" \
-  -e MinIO__Endpoint="<host>:9000" \
-  -e MinIO__AccessKey=<access-key> \
-  -e MinIO__SecretKey=<secret-key> \
-  -e MinIO__Bucket=photostand \
-  -p 8080:8080 \
-  ghcr.io/association-ephemere/job-svc:latest
-```
-
-## Run in development
+## Run & Test
 
 ```bash
 dotnet run --project src/JobSvc
-```
-
-## Run tests
-
-```bash
 dotnet test
 ```
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md)
