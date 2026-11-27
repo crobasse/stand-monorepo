@@ -18,7 +18,8 @@ RUN --mount=type=cache,id=nuget-win-x64,target=/root/.nuget/packages \
     --no-restore
 
 FROM alpine:3.20 AS final
+RUN apk add --no-cache jq
 COPY --from=build /dist /dist
 COPY scripts/export-win-dist.sh /export-win-dist.sh
-RUN sed -i 's/\r$//' /export-win-dist.sh && chmod +x /export-win-dist.sh
+RUN chmod +x /export-win-dist.sh
 ENTRYPOINT ["/export-win-dist.sh"]

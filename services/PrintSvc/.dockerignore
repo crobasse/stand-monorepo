@@ -1,6 +1,12 @@
 **/.git
 **/bin
 **/obj
+**/tmp
+**/temp
+**/appsettings.local.json
+**/appsettings.Development.json
+.env
+.env.*
 tests/
 *.md
 *.sln
@@ -11,3 +17,5 @@ tests/
 .vscode/
 LICENSE
 publish*/
+Dockerfile*
+.dockerignore

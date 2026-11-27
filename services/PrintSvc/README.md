@@ -32,32 +32,38 @@ flowchart LR
 - MinIO accessible on `localhost:9000` (via Docker)
 - A printer installed on the machine
 
-> RabbitMQ and MinIO are managed by [stand-infra](https://github.com/Association-Ephemere/stand-infra). Run docker compose up there first.
+> RabbitMQ and S3 (RustFS) are managed by `../../infra/docker-compose.yml`. Run `docker compose up` there first.
 
 ## Configuration
 
-Create an `appsettings.local.json` file at the root (not committed):
+Create an `appsettings.local.json` file at the root (not committed, or override via environment variables such as `Broker__Password` / `Storage__SecretKey` — environment variables always take precedence over `appsettings.local.json`):
 
 ```json
 {
   "Broker": {
     "Host": "localhost",
     "Port": 5672,
-    "Username": "guest",
-    "Password": "guest",
+    "Username": "photostand",
+    "Password": "<RABBITMQ_PASS>",
+    "Exchange": "photostand",
     "JobsQueue": "print.jobs",
-    "ResultsQueue": "print.status"
+    "ResultsQueue": "print.status",
+    "PrefetchCount": 1
   },
   "Storage": {
     "Endpoint": "localhost:9000",
-    "AccessKey": "minioadmin",
-    "SecretKey": "minioadmin",
-    "Bucket": "photos",
-    "TempDirectory":  "./tmp/",
-    "UseSSL": false
+    "AccessKey": "photostand",
+    "SecretKey": "<S3_SECRET_KEY>",
+    "Bucket": "photostand",
+    "TempDirectory": "./tmp/",
+    "UseSSL": false,
+    "RequestTimeoutSeconds": 30
   },
   "Printing": {
-    "PrinterName": ""
+    "PrinterName": "",
+    "PaperWidthInches": 6.0,
+    "PaperHeightInches": 4.0,
+    "JobTimeoutSeconds": 180
   }
 }
 ```
@@ -78,11 +84,13 @@ dotnet test
 
 ## Install as Windows Service
 
+Run PowerShell as Administrator:
+
 ```powershell
-dotnet publish src/PrintSvc -c Release -r win-x64 --self-contained -o ./publish
-sc create PrintSvc binPath="C:\path\to\publish\PrintSvc.exe"
-sc start PrintSvc
+.\scripts\install-windows.ps1 -BrokerHost localhost -StorageEndpoint localhost:9000
 ```
+
+*(The script prompts securely for `RABBITMQ_PASS` and `S3_SECRET_KEY`, publishes a self-contained `win-x64` build and configures automatic Windows Service recovery.)*
 
 ## Message contracts
 
