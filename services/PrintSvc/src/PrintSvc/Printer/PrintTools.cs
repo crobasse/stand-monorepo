@@ -2,13 +2,11 @@ using System.Drawing;
 using System.Drawing.Printing;
 using System.Runtime.Versioning;
 
-
 namespace PrintSvc.Printer;
 
 [SupportedOSPlatform("windows")]
 public static class PrintTools
 {
-
     public static string Print(
         this FileInfo value,
         string? printerName = null,
@@ -21,9 +19,9 @@ public static class PrintTools
             throw new FileNotFoundException($"Photo to print not found: {value.FullName}", value.FullName);
         }
 
-        if (copies < 1)
+        if (copies < 1 || copies > short.MaxValue)
         {
-            throw new ArgumentOutOfRangeException(nameof(copies), "Copies must be greater than zero.");
+            throw new ArgumentOutOfRangeException(nameof(copies), $"Copies must be between 1 and {short.MaxValue}.");
         }
 
         if (paperWidthInches <= 0 || paperHeightInches <= 0)
@@ -31,15 +29,22 @@ public static class PrintTools
             throw new ArgumentOutOfRangeException(nameof(paperWidthInches), "Paper dimensions must be greater than zero.");
         }
 
-        short requestedCopies = checked((short)copies);
+        short requestedCopies = (short)copies;
+
+        using PrintDocument document = CreatePrintDocument(printerName, requestedCopies, paperWidthInches, paperHeightInches);
+        if (!document.PrinterSettings.IsValid)
+        {
+            string target = string.IsNullOrWhiteSpace(printerName) ? "(default printer)" : printerName;
+            throw new InvalidOperationException($"Printer '{target}' is not valid or not available.");
+        }
 
         using Image image = Image.FromFile(value.FullName);
 
         bool imageIsPortrait = image.Size.Height > image.Size.Width;
         if (imageIsPortrait)
+        {
             image.RotateFlip(RotateFlipType.Rotate90FlipNone);
-
-        using PrintDocument document = CreatePrintDocument(printerName, requestedCopies, paperWidthInches, paperHeightInches);
+        }
 
         string documentName = $"photo-{Guid.NewGuid():N}";
         document.DocumentName = documentName;
@@ -130,5 +135,4 @@ public static class PrintTools
         int y = (imageSize.Height - cropHeight) / 2;
         return new Rectangle(0, y, imageSize.Width, cropHeight);
     }
-
 }
