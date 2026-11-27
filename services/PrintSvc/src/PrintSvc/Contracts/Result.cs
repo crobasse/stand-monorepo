@@ -2,6 +2,13 @@ using System.Text.Json.Serialization;
 
 namespace PrintSvc.Contracts;
 
+public static class PrintStatus
+{
+    public const string Printing = "printing";
+    public const string Done = "done";
+    public const string Error = "error";
+}
+
 public class Result
 {
     [JsonPropertyName("jobId")]
