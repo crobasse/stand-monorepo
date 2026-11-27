@@ -1,3 +1,4 @@
+using System.Text;
 using JobSvc.Consumers;
 using JobSvc.Data;
 using JobSvc.Models;
@@ -5,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using RabbitMQ.Client;
 
 namespace JobSvc.Tests;
 
@@ -90,6 +92,39 @@ public class PrintStatusConsumerTests
         Assert.Equal(5, job.Printed);
     }
 
+    [Theory]
+    [InlineData(JobStatus.Done, "printing")]
+    [InlineData(JobStatus.Done, "error")]
+    [InlineData(JobStatus.Archived, "printing")]
+    [InlineData(JobStatus.Archived, "done")]
+    [InlineData(JobStatus.Error, "printing")]
+    public async Task HandleMessage_DisallowedTransition_IsIgnored(JobStatus initialStatus, string incomingStatus)
+    {
+        var (consumer, sp) = CreateConsumer();
+        var jobId = Guid.NewGuid();
+        await SeedJobAsync(sp, new Job { Id = jobId, Status = initialStatus, Total = 3, Printed = 2, Error = "original" });
+
+        await consumer.HandleMessageAsync(new PrintStatusMessage(jobId, incomingStatus, 1, 3, "stale"), CancellationToken.None);
+
+        var job = await GetJobAsync(sp, jobId);
+        Assert.Equal(initialStatus, job!.Status);
+        Assert.Equal(2, job.Printed);
+        Assert.Equal("original", job.Error);
+    }
+
+    [Fact]
+    public async Task HandleMessage_PrintedCount_NeverRegresses()
+    {
+        var (consumer, sp) = CreateConsumer();
+        var jobId = Guid.NewGuid();
+        await SeedJobAsync(sp, new Job { Id = jobId, Status = JobStatus.Printing, Total = 5, Printed = 3 });
+
+        await consumer.HandleMessageAsync(new PrintStatusMessage(jobId, "printing", 1, 5, null), CancellationToken.None);
+
+        var job = await GetJobAsync(sp, jobId);
+        Assert.Equal(3, job!.Printed);
+    }
+
     [Fact]
     public async Task HandleMessage_StatusCaseInsensitive_Succeeds()
     {
@@ -145,5 +180,53 @@ public class PrintStatusConsumerTests
 
         var job = await GetJobAsync(sp, jobId);
         Assert.True(job!.UpdatedAt > originalUpdatedAt);
+    }
+
+    [Fact]
+    public async Task ProcessDeliveryAsync_InvalidJson_ForwardsToDlqAndNacksWithoutRequeue()
+    {
+        var (consumer, _) = CreateConsumer();
+        var channel = new Mock<IChannel>();
+        byte[] badBody = Encoding.UTF8.GetBytes("{not-json");
+
+        await consumer.ProcessDeliveryAsync(channel.Object, 11, badBody, "corr-bad", CancellationToken.None);
+
+        channel.Verify(c => c.BasicPublishAsync(
+            RabbitMqInitializer.DeadLetterExchangeName,
+            RabbitMqInitializer.PrintStatusDlqQueue,
+            false,
+            It.Is<BasicProperties>(p => p.Persistent && p.CorrelationId == "corr-bad"),
+            It.IsAny<ReadOnlyMemory<byte>>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        channel.Verify(c => c.BasicNackAsync(11, false, false, It.IsAny<CancellationToken>()), Times.Once);
+        channel.Verify(c => c.BasicAckAsync(It.IsAny<ulong>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ProcessDeliveryAsync_TransientDbError_NacksWithRequeueAndDoesNotDiscard()
+    {
+        var scopeFactory = new Mock<IServiceScopeFactory>();
+        scopeFactory.Setup(f => f.CreateScope()).Throws(new TimeoutException("Transient DB outage"));
+
+        var consumer = new PrintStatusConsumer(
+            Mock.Of<IRabbitMqConnectionManager>(),
+            scopeFactory.Object,
+            NullLogger<PrintStatusConsumer>.Instance);
+
+        var channel = new Mock<IChannel>();
+        byte[] validBody = Encoding.UTF8.GetBytes(
+            $"{{\"jobId\":\"{Guid.NewGuid()}\",\"status\":\"printing\",\"printed\":1,\"total\":2,\"error\":null}}");
+
+        await consumer.ProcessDeliveryAsync(channel.Object, 15, validBody, "corr-db", CancellationToken.None);
+
+        channel.Verify(c => c.BasicNackAsync(15, false, true, It.IsAny<CancellationToken>()), Times.Once);
+        channel.Verify(c => c.BasicPublishAsync(
+            RabbitMqInitializer.DeadLetterExchangeName,
+            It.IsAny<string>(),
+            It.IsAny<bool>(),
+            It.IsAny<BasicProperties>(),
+            It.IsAny<ReadOnlyMemory<byte>>(),
+            It.IsAny<CancellationToken>()), Times.Never);
     }
 }
