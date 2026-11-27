@@ -1,0 +1,15 @@
+# Override optionnel pour le mode double-PC (à utiliser sur PC A uniquement) :
+#   docker compose -f docker-compose.yml -f docker-compose.double-pc.yml up -d --build
+#
+# Expose S3 (:9000) et RabbitMQ (:5672) uniquement sur l'IP LAN dédiée (LAN_BIND_IP)
+# afin que le PC secondaire (profil secondary / secondary,print-vm) puisse uploader
+# les photos et consommer les jobs d'impression.
+
+services:
+  minio:
+    ports:
+      - "${LAN_BIND_IP:?Set LAN_BIND_IP to PC A LAN IP in .env}:9000:9000"
+
+  rabbitmq:
+    ports:
+      - "${LAN_BIND_IP:?Set LAN_BIND_IP to PC A LAN IP in .env}:5672:5672"

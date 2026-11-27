@@ -1,0 +1,4 @@
+# Proprietary printer driver archives are intentionally kept out of Git.
+*.zip
+*.exe
+*.msi

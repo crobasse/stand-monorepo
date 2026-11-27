@@ -1,0 +1,45 @@
+# Environment & secrets (never commit!)
+.env
+.env.*
+!.env.example
+**/appsettings.local.json
+*.secrets.json
+
+# .NET build & test artifacts
+[Bb]in/
+[Oo]bj/
+publish/
+publish-*/
+TestResults/
+coverage/
+*.user
+*.suo
+*.cache
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Runtime volumes, captures, temporary files
+infra/volumes/capture/*
+!infra/volumes/capture/.gitkeep
+infra/volumes/db/
+**/tmp/
+**/temp/
+*.tmp
+*.log
+
+# Heavy proprietary Windows printer drivers (stored outside Git; see infra/print-vm/drivers/README.txt)
+infra/print-vm/drivers/*.zip
+infra/print-vm/drivers/*.exe
+infra/print-vm/drivers/*.msi
+
+# IDE & OS
+.vs/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db

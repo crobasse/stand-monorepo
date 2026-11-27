@@ -1,0 +1,55 @@
+{
+    auto_https off
+    admin off
+}
+
+:8080 {
+    log {
+        output stdout
+        format json
+    }
+
+    # Baseline HTTP security headers
+    header {
+        -Server
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    }
+
+    # Reverse-proxy liveness probe
+    handle /health {
+        respond "ok" 200
+    }
+
+    # Runtime JS config must never be cached by browsers
+    @env_config path /env-config.js
+    handle @env_config {
+        header Cache-Control "no-store, no-cache, must-revalidate"
+        reverse_proxy frontend:80
+    }
+
+    # Backend API + SSE (strip /api prefix, disable buffering for real-time SSE)
+    handle_path /api/* {
+        reverse_proxy job-svc:8080 {
+            flush_interval -1
+            header_up X-Request-ID {http.request.uuid}
+        }
+    }
+
+    # S3 presigned photo downloads ONLY (read-only GET/HEAD, preserve Host for SigV4)
+    @s3_bucket path /{$S3_BUCKET:photostand}/*
+    handle @s3_bucket {
+        @s3_forbidden not method GET HEAD
+        respond @s3_forbidden "Method Not Allowed" 405
+        reverse_proxy minio:9000 {
+            header_up Host {http.request.host}
+        }
+    }
+
+    # Frontend SPA
+    handle {
+        reverse_proxy frontend:80
+    }
+}

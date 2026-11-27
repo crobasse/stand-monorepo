@@ -1,0 +1,468 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # Single HTTP entrypoint on LAN: routes / -> frontend, /api/* -> job-svc, /<bucket>/* (GET/HEAD) -> minio
+  caddy:
+    profiles: [primary]
+    image: caddy:2.10-alpine
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      S3_BUCKET: "${S3_BUCKET:-photostand}"
+      XDG_CONFIG_HOME: /tmp/caddy/config
+      XDG_DATA_HOME: /tmp/caddy/data
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "${HTTP_BIND_IP:-0.0.0.0}:${HTTP_PORT:-80}:8080"
+    networks:
+      - edge_net
+    depends_on:
+      frontend:
+        condition: service_healthy
+      job-svc:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    logging: *default-logging
+    restart: unless-stopped
+
+  postgres:
+    profiles: [primary]
+    image: postgres:16.16-alpine
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-photostand}"
+      POSTGRES_USER: "${POSTGRES_USER:-photostand}"
+      # Refuses to boot if empty (enforced by official postgres entrypoint)
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # Intentionally NOT published on host — strictly isolated on internal data_net.
+    # Use the 'tools' profile (pgadmin on 127.0.0.1:5050) for local administration.
+    networks:
+      - data_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    logging: *default-logging
+    restart: unless-stopped
+
+  rabbitmq:
+    profiles: [primary]
+    image: rabbitmq:4.4-management-alpine
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_USER:-photostand}"
+      # Validated non-empty by rabbitmq-init before job-svc can start
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASS:-}"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      # Localhost-only by default (native Windows PrintSvc + admin UI).
+      # Use docker-compose.double-pc.yml to bind 5672 on LAN_BIND_IP for a secondary PC.
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    networks:
+      app_net:
+        aliases:
+          - rabbitmq.stand.local
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    logging: *default-logging
+    restart: unless-stopped
+
+  minio:
+    profiles: [primary]
+    image: rustfs/rustfs:1.0.6
+    security_opt:
+      - no-new-privileges:true
+    command: /data
+    environment:
+      RUSTFS_ACCESS_KEY: "${S3_ACCESS_KEY:-photostand}"
+      RUSTFS_SECRET_KEY: "${S3_SECRET_KEY:?Run ./scripts/init-env.sh or set S3_SECRET_KEY in .env}"
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - minio_data:/data
+    ports:
+      # Localhost-only by default (native Windows PrintSvc + console UI).
+      # Presigned browser downloads are served read-only through Caddy.
+      # Use docker-compose.double-pc.yml to bind 9000 on LAN_BIND_IP for a secondary PC.
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    networks:
+      edge_net:
+      app_net:
+        aliases:
+          - minio.stand.local
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    stop_grace_period: 20s
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 256
+    logging: *default-logging
+    restart: unless-stopped
+
+  minio-init:
+    profiles: [primary]
+    image: rclone/rclone:1.76.0
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - app_net
+    environment:
+      RCLONE_CONFIG_LOCAL_TYPE: s3
+      RCLONE_CONFIG_LOCAL_PROVIDER: Other
+      RCLONE_CONFIG_LOCAL_ENDPOINT: http://minio:9000
+      RCLONE_CONFIG_LOCAL_ACCESS_KEY_ID: "${S3_ACCESS_KEY:-photostand}"
+      RCLONE_CONFIG_LOCAL_SECRET_ACCESS_KEY: "${S3_SECRET_KEY:?Run ./scripts/init-env.sh or set S3_SECRET_KEY in .env}"
+      S3_BUCKET: "${S3_BUCKET:-photostand}"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        for i in 1 2 3 4 5; do
+          if rclone mkdir "local:$$S3_BUCKET"; then
+            echo "Bucket $$S3_BUCKET ready"
+            exit 0
+          fi
+          echo "Waiting for S3 endpoint (attempt $$i/5)..."
+          sleep 2
+        done
+        exit 1
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default-logging
+    restart: on-failure:5
+
+  rabbitmq-init:
+    profiles: [primary]
+    image: curlimages/curl:8.23.0
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - app_net
+    environment:
+      RABBITMQ_USER: "${RABBITMQ_USER:-photostand}"
+      RABBITMQ_PASS: "${RABBITMQ_PASS:-}"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        if [ -z "$$RABBITMQ_PASS" ]; then
+          echo "ERROR: RABBITMQ_PASS must be set in .env (run ./scripts/init-env.sh)" >&2
+          exit 1
+        fi
+        API="http://rabbitmq:15672/api"
+        rmq_api() {
+          curl -fsS --retry 10 --retry-delay 2 --retry-connrefused --retry-all-errors \
+            -u "$$RABBITMQ_USER:$$RABBITMQ_PASS" \
+            -H "Content-Type: application/json" "$$@"
+        }
+        rmq_api -X PUT "$$API/exchanges/%2F/photostand" -d '{"type":"direct","durable":true}'
+        rmq_api -X PUT "$$API/queues/%2F/print.jobs" -d '{"durable":true}'
+        rmq_api -X PUT "$$API/queues/%2F/print.status" -d '{"durable":true}'
+        rmq_api -X POST "$$API/bindings/%2F/e/photostand/q/print.jobs" -d '{"routing_key":"print.jobs"}'
+        rmq_api -X POST "$$API/bindings/%2F/e/photostand/q/print.status" -d '{"routing_key":"print.status"}'
+        echo "RabbitMQ topology ready"
+    mem_limit: 64m
+    cpus: 0.25
+    logging: *default-logging
+    restart: on-failure:5
+
+  pgadmin:
+    profiles: [tools]
+    image: dpage/pgadmin4:9.19.0
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PGADMIN_DEFAULT_EMAIL: "${PGADMIN_EMAIL:-admin@photostand.local}"
+      # Refuses to boot if empty (enforced by official pgadmin entrypoint)
+      PGADMIN_DEFAULT_PASSWORD: "${PGADMIN_PASSWORD:-}"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+    ports:
+      - "127.0.0.1:5050:80"
+    networks:
+      - data_net
+      - edge_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/misc/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    cpus: 0.5
+    logging: *default-logging
+    restart: unless-stopped
+
+  job-svc:
+    profiles: [primary]
+    build: ../services/JobSvc
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-photostand};Username=${POSTGRES_USER:-photostand};Password=${POSTGRES_PASSWORD:-}"
+      RabbitMq__Uri: "amqp://${RABBITMQ_USER:-photostand}:${RABBITMQ_PASS:-}@rabbitmq:5672"
+      MinIO__Endpoint: "minio:9000"
+      # Signs presigned URLs with the public host served by Caddy (no :9000 exposed on LAN)
+      MinIO__PublicEndpoint: "${PUBLIC_HOST:-localhost}"
+      MinIO__AccessKey: "${S3_ACCESS_KEY:-photostand}"
+      MinIO__SecretKey: "${S3_SECRET_KEY:?Run ./scripts/init-env.sh or set S3_SECRET_KEY in .env}"
+      MinIO__UseSSL: "${S3_USE_SSL:-false}"
+      MinIO__Bucket: "${S3_BUCKET:-photostand}"
+      Cors__AllowedOrigins: "${CORS_ALLOWED_ORIGINS:-http://${PUBLIC_HOST:-localhost}}"
+    networks:
+      - edge_net
+      - app_net
+      - data_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    logging: *default-logging
+    restart: unless-stopped
+
+  ingest-svc:
+    profiles: [primary, secondary]
+    build: ../services/IngestSvc
+    user: "${PUID:-1000}:${PGID:-1000}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOTNET_ENVIRONMENT: Production
+      Watcher__Path: /data/watch
+      Watcher__StandId: "${STAND_ID:-stand-a}"
+      Watcher__ProcessedPath: /data/processed
+      Watcher__FailedPath: /data/failed
+      Storage__Endpoint: "${STORAGE_ENDPOINT:-minio:9000}"
+      Storage__AccessKey: "${S3_ACCESS_KEY:-photostand}"
+      Storage__SecretKey: "${S3_SECRET_KEY:?Run ./scripts/init-env.sh or set S3_SECRET_KEY in .env}"
+      Storage__UseSSL: "${S3_USE_SSL:-false}"
+      Storage__Bucket: "${S3_BUCKET:-photostand}"
+      Storage__FullPrefix: full
+      Storage__LowPrefix: low
+      Watermark__BottomLeftPath: /watermarks/IONIS.png
+      Watermark__BottomRightPath: /watermarks/Ephemere_Logo_Blanc.png
+      Watermark__PaddingX: "${WATERMARK_PADDING_X:-300}"
+      Watermark__PaddingY: "${WATERMARK_PADDING_Y:-100}"
+      Watermark__HeightPx: "${WATERMARK_HEIGHT_PX:-300}"
+    volumes:
+      - ./volumes/capture/${STAND_ID:-stand-a}:/data
+      - ./watermark:/watermarks:ro
+    networks:
+      - app_net
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+        required: false
+    healthcheck:
+      # TODO(Etape 4): replace with real HTTP /health check once exposed by IngestSvc
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 128
+    logging: *default-logging
+    restart: unless-stopped
+
+  frontend:
+    profiles: [primary]
+    build: ../frontend
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Same-origin relative path proxied by Caddy -> eliminates CORS & hardcoded LAN IPs
+      VITE_JOB_SERVICE_URL: "/api"
+    networks:
+      - edge_net
+    depends_on:
+      job-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Linux host only: builds Windows PrintSvc.exe and runs it inside a Windows VM
+  # with USB passthrough for proprietary printer drivers (e.g. Fujifilm DX100).
+  # Enable via COMPOSE_PROFILES=primary,print-vm (or secondary,print-vm on PC B).
+  print-svc-builder:
+    profiles: [print-vm]
+    build:
+      context: ../services/PrintSvc
+      dockerfile: Dockerfile.win-publish
+      network: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PRINT_BROKER_HOST: "${PRINT_BROKER_HOST:-rabbitmq.stand.local}"
+      PRINT_BROKER_PORT: "${PRINT_BROKER_PORT:-5672}"
+      PRINT_BROKER_USER: "${RABBITMQ_USER:-photostand}"
+      PRINT_BROKER_PASS: "${RABBITMQ_PASS:-}"
+      PRINT_STORAGE_ENDPOINT: "${PRINT_STORAGE_ENDPOINT:-minio.stand.local:9000}"
+      PRINT_STORAGE_ACCESS_KEY: "${S3_ACCESS_KEY:-photostand}"
+      PRINT_STORAGE_SECRET_KEY: "${S3_SECRET_KEY:?Run ./scripts/init-env.sh or set S3_SECRET_KEY in .env}"
+      PRINT_STORAGE_BUCKET: "${S3_BUCKET:-photostand}"
+      PRINT_STORAGE_USE_SSL: "${S3_USE_SSL:-false}"
+      PRINTER_NAME: "${PRINTER_NAME:-}"
+      PAPER_WIDTH_INCHES: "${PAPER_WIDTH_INCHES:-6.0}"
+      PAPER_HEIGHT_INCHES: "${PAPER_HEIGHT_INCHES:-4.0}"
+    volumes:
+      - print_svc_dist:/out
+    mem_limit: 2g
+    logging: *default-logging
+    restart: "no"
+
+  print-vm:
+    profiles: [print-vm]
+    image: dockurr/windows:6.06
+    depends_on:
+      print-svc-builder:
+        condition: service_completed_successfully
+      rabbitmq-init:
+        condition: service_completed_successfully
+        required: false
+      minio-init:
+        condition: service_completed_successfully
+        required: false
+    environment:
+      VERSION: "${PRINT_VM_WINDOWS_VERSION:-10}"
+      USERNAME: "${PRINT_VM_USERNAME:-standadmin}"
+      PASSWORD: "${PRINT_VM_PASSWORD:-}"
+      RAM_SIZE: "${PRINT_VM_RAM:-4G}"
+      CPU_CORES: "${PRINT_VM_CPUS:-2}"
+      DISK_SIZE: "${PRINT_VM_DISK:-40G}"
+      LANGUAGE: "French"
+      ARGUMENTS: "${PRINTER_USB_ARGS:--device usb-host,vendorid=0x04cb,productid=0x5007}"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+      - /dev/bus/usb
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # Localhost-only: never expose noVNC or RDP on the event LAN
+      - "127.0.0.1:8006:8006"
+      - "127.0.0.1:3389:3389/tcp"
+      - "127.0.0.1:3389:3389/udp"
+    networks:
+      # Isolated from data_net (cannot reach PostgreSQL)
+      - app_net
+    volumes:
+      - print_vm_storage:/storage
+      - print_svc_dist:/data/print-svc:ro
+      - ./print-vm/oem:/oem:ro
+      - ./print-vm/drivers:/data/drivers:ro
+    stop_grace_period: 2m
+    logging: *default-logging
+    restart: unless-stopped
+
+networks:
+  edge_net:
+    driver: bridge
+  app_net:
+    driver: bridge
+  data_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  minio_data:
+  pgadmin_data:
+  print_svc_dist:
+  print_vm_storage:
