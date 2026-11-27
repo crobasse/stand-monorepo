@@ -1,31 +1,33 @@
-using System.Text.Json;
 using JobSvc.Data;
 using JobSvc.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
-using RabbitMQ.Client;
 
 namespace JobSvc.Consumers;
 
 public sealed partial class StuckJobsWatchdog : BackgroundService
 {
-    private readonly IRabbitMqConnectionManager _connectionManager;
+    private readonly IPrintJobPublisher _publisher;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly WatchdogOptions _options;
     private readonly ILogger<StuckJobsWatchdog> _logger;
 
-    private static readonly JsonSerializerOptions SerializeOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
-    public StuckJobsWatchdog(
+    internal StuckJobsWatchdog(
         IRabbitMqConnectionManager connectionManager,
         IServiceScopeFactory scopeFactory,
         IOptions<WatchdogOptions> options,
         ILogger<StuckJobsWatchdog> logger)
+        : this(new PrintJobPublisher(connectionManager), scopeFactory, options, logger)
     {
-        _connectionManager = connectionManager;
+    }
+
+    public StuckJobsWatchdog(
+        IPrintJobPublisher publisher,
+        IServiceScopeFactory scopeFactory,
+        IOptions<WatchdogOptions> options,
+        ILogger<StuckJobsWatchdog> logger)
+    {
+        _publisher = publisher;
         _scopeFactory = scopeFactory;
         _options = options.Value;
         _logger = logger;
@@ -35,16 +37,26 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(_options.IntervalMinutes));
 
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        try
         {
-            try
+            while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await RunAsync(stoppingToken);
+                try
+                {
+                    await RunAsync(stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    LogRunFailed(_logger, ex);
+                }
             }
-            catch (Exception ex)
-            {
-                LogRunFailed(_logger, ex);
-            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
         }
     }
 
@@ -58,7 +70,9 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
         {
             var db = scope.ServiceProvider.GetRequiredService<JobDbContext>();
             staleJobIds = await db.Jobs
-                .Where(j => j.Status == JobStatus.Printing && j.UpdatedAt < threshold)
+                .Where(j =>
+                    (j.Status == JobStatus.Printing || j.Status == JobStatus.Queued || j.Status == JobStatus.Requeued)
+                    && j.UpdatedAt < threshold)
                 .Select(j => j.Id)
                 .ToListAsync(ct);
         }
@@ -77,6 +91,10 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
             {
                 await ProcessJobAsync(jobId, ct);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 LogJobProcessingFailed(_logger, ex, jobId);
@@ -90,7 +108,7 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
         var db = scope.ServiceProvider.GetRequiredService<JobDbContext>();
 
         var job = await db.Jobs
-            .Include(j => j.Photos)
+            .Include(j => j.Photos.OrderBy(p => p.Order))
             .FirstOrDefaultAsync(j => j.Id == jobId, ct);
 
         if (job is null)
@@ -99,8 +117,8 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
             return;
         }
 
-        // Re-check status inside the new scope — another process may have updated it
-        if (job.Status != JobStatus.Printing)
+        // Re-check status inside the new scope — another process may have completed or archived it
+        if (!JobStatusTransitions.IsWatchdogMonitored(job.Status))
             return;
 
         if (job.RetryCount >= _options.MaxRetries)
@@ -115,14 +133,18 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
         job.Error = "max retries reached";
         job.UpdatedAt = DateTimeOffset.UtcNow;
 
-        var payload = BuildNotifyPayload(job);
+        var payload = JobStatusTransitions.BuildNotifyPayload(job);
 
         if (db.Database.IsRelational())
         {
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
-            await db.SaveChangesAsync(ct);
-            await db.Database.ExecuteSqlAsync($"SELECT pg_notify('job_status', {payload})", ct);
-            await tx.CommitAsync(ct);
+            var strategy = db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                await db.SaveChangesAsync(ct);
+                await db.Database.ExecuteSqlAsync($"SELECT pg_notify('job_status', {payload})", ct);
+                await tx.CommitAsync(ct);
+            });
         }
         else
         {
@@ -134,61 +156,42 @@ public sealed partial class StuckJobsWatchdog : BackgroundService
 
     private async Task RequeueJobAsync(JobDbContext db, Job job, CancellationToken ct)
     {
-        var startFromIndex = job.Printed;
+        var orderedPhotos = job.Photos
+            .OrderBy(p => p.Order)
+            .Select(p => new PrintJobPhoto(p.PhotoStorageKey, p.Copies))
+            .ToList();
 
-        await PublishRequeueMessageAsync(job, startFromIndex, ct);
+        int startFromIndex = Math.Clamp(job.Printed, 0, orderedPhotos.Count);
+        var message = new PrintJobMessage(job.Id, orderedPhotos, startFromIndex);
 
+        // Commit state transition BEFORE publishing to RabbitMQ to prevent race conditions
+        // where a fast print-svc response gets overwritten by 'requeued'.
         job.Status = JobStatus.Requeued;
         job.RetryCount++;
         job.UpdatedAt = DateTimeOffset.UtcNow;
 
-        var payload = BuildNotifyPayload(job);
+        var payload = JobStatusTransitions.BuildNotifyPayload(job);
 
         if (db.Database.IsRelational())
         {
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
-            await db.SaveChangesAsync(ct);
-            await db.Database.ExecuteSqlAsync($"SELECT pg_notify('job_status', {payload})", ct);
-            await tx.CommitAsync(ct);
+            var strategy = db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                await db.SaveChangesAsync(ct);
+                await db.Database.ExecuteSqlAsync($"SELECT pg_notify('job_status', {payload})", ct);
+                await tx.CommitAsync(ct);
+            });
         }
         else
         {
             await db.SaveChangesAsync(ct);
         }
 
+        await _publisher.PublishAsync(message, correlationId: $"watchdog-{job.Id:N}-{job.RetryCount}", ct: ct);
+
         LogJobRequeued(_logger, job.Id, job.RetryCount);
     }
-
-    private async Task PublishRequeueMessageAsync(Job job, int startFromIndex, CancellationToken ct)
-    {
-        var connection = await _connectionManager.GetConnectionAsync(ct);
-        using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
-
-        var message = new
-        {
-            JobId = job.Id,
-            Photos = job.Photos.Select(p => new { p.PhotoStorageKey, p.Copies }),
-            StartFromIndex = startFromIndex
-        };
-
-        var body = JsonSerializer.SerializeToUtf8Bytes(message, SerializeOptions);
-
-        await channel.BasicPublishAsync(
-            exchange: RabbitMqInitializer.ExchangeName,
-            routingKey: RabbitMqInitializer.PrintJobsQueue,
-            body: body,
-            cancellationToken: ct);
-    }
-
-    private static string BuildNotifyPayload(Job job) =>
-        JsonSerializer.Serialize(new
-        {
-            jobId = job.Id.ToString(),
-            status = job.Status.ToString().ToLower(),
-            printed = job.Printed,
-            total = job.Total,
-            error = job.Error
-        });
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Watchdog found no stale jobs.")]
     private static partial void LogNoStaleJobs(ILogger logger);
