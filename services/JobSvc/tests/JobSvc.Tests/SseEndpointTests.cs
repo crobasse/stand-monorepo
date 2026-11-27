@@ -55,24 +55,24 @@ public class SseEndpointTests : IDisposable
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("ConnectionStrings:Postgres", "Host=localhost");
-            builder.UseSetting("RabbitMq:Uri", "amqp://guest:guest@localhost/");
+            builder.UseSetting("RabbitMq:Uri", "amqp://test:test@localhost/");
+            builder.UseSetting("MinIO:Endpoint", "localhost:9000");
+            builder.UseSetting("MinIO:AccessKey", "testkey");
+            builder.UseSetting("MinIO:SecretKey", "testsecret");
+            builder.UseSetting("MinIO:Bucket", "photostand");
 
             builder.ConfigureServices(services =>
             {
-                var dbDescriptor = services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>));
-                services.Remove(dbDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>)));
                 services.AddDbContext<JobDbContext>(options => options.UseInMemoryDatabase(dbName));
 
-                var managerDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager));
-                services.Remove(managerDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager)));
                 services.AddSingleton<IRabbitMqConnectionManager>(_ => rabbitManagerMock.Object);
 
-                var initDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer));
-                services.Remove(initDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer)));
                 services.AddSingleton<IRabbitMqInitializer>(_ => rabbitInitializerMock.Object);
 
-                var npgsqlDescriptor = services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory));
-                services.Remove(npgsqlDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory)));
                 services.AddSingleton<INpgsqlConnectionFactory>(_ => npgsqlFactoryMock.Object);
             });
         });
@@ -167,9 +167,8 @@ public class SseEndpointTests : IDisposable
         using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(stream);
 
-        // Read initial state event
         var dataLine = await reader.ReadLineAsync(cts.Token);
-        await reader.ReadLineAsync(cts.Token); // blank separator line
+        await reader.ReadLineAsync(cts.Token);
 
         Assert.NotNull(dataLine);
         Assert.StartsWith("data: ", dataLine);
@@ -177,10 +176,8 @@ public class SseEndpointTests : IDisposable
         Assert.Equal("printing", initial.GetProperty("status").GetString());
         Assert.Equal(1, initial.GetProperty("printed").GetInt32());
 
-        // Push a done update
         statusChannel.Writer.TryWrite(new StatusUpdate(job.Id.ToString(), "done", 3, 3, null));
 
-        // Read the forwarded event
         var dataLine2 = await reader.ReadLineAsync(cts.Token);
         Assert.NotNull(dataLine2);
         Assert.StartsWith("data: ", dataLine2);
@@ -206,15 +203,12 @@ public class SseEndpointTests : IDisposable
         using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(stream);
 
-        // Consume initial event
-        await reader.ReadLineAsync(cts.Token); // data line
-        await reader.ReadLineAsync(cts.Token); // blank
+        await reader.ReadLineAsync(cts.Token);
+        await reader.ReadLineAsync(cts.Token);
 
-        // Push update for a different job, then the real one
         statusChannel.Writer.TryWrite(new StatusUpdate(Guid.NewGuid().ToString(), "done", 3, 3, null));
         statusChannel.Writer.TryWrite(new StatusUpdate(job.Id.ToString(), "done", 3, 3, null));
 
-        // Should eventually receive the matching update
         var dataLine = await reader.ReadLineAsync(cts.Token);
         Assert.Contains("\"status\":\"done\"", dataLine);
         Assert.Contains(job.Id.ToString(), dataLine);
@@ -238,7 +232,6 @@ public class SseEndpointTests : IDisposable
         using var reader1 = new StreamReader(await response1.Content.ReadAsStreamAsync(cts.Token));
         using var reader2 = new StreamReader(await response2.Content.ReadAsStreamAsync(cts.Token));
 
-        // Consume initial events on both clients
         await reader1.ReadLineAsync(cts.Token);
         await reader1.ReadLineAsync(cts.Token);
         await reader2.ReadLineAsync(cts.Token);

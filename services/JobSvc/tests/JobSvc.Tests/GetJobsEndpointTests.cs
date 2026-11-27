@@ -13,11 +13,6 @@ namespace JobSvc.Tests;
 
 public class GetJobsEndpointTests : IDisposable
 {
-    private record JobListResponse(List<JobListItemDto> Jobs, int Total);
-    private record JobListItemDto(Guid Id, string Status, int Total, int Printed, int RetryCount, int TicketNumber, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
-    private record JobDetailResponse(Guid Id, string Status, int Total, int Printed, int RetryCount, int TicketNumber, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, List<PhotoDto> Photos);
-    private record PhotoDto(string PhotoStorageKey, int Copies);
-
     private readonly List<WebApplicationFactory<Program>> _factories = [];
 
     public void Dispose()
@@ -56,24 +51,24 @@ public class GetJobsEndpointTests : IDisposable
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("ConnectionStrings:Postgres", "Host=localhost");
-            builder.UseSetting("RabbitMq:Uri", "amqp://guest:guest@localhost/");
+            builder.UseSetting("RabbitMq:Uri", "amqp://test:test@localhost/");
+            builder.UseSetting("MinIO:Endpoint", "localhost:9000");
+            builder.UseSetting("MinIO:AccessKey", "testkey");
+            builder.UseSetting("MinIO:SecretKey", "testsecret");
+            builder.UseSetting("MinIO:Bucket", "photostand");
 
             builder.ConfigureServices(services =>
             {
-                var dbDescriptor = services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>));
-                services.Remove(dbDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>)));
                 services.AddDbContext<JobDbContext>(options => options.UseInMemoryDatabase(dbName));
 
-                var managerDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager));
-                services.Remove(managerDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager)));
                 services.AddSingleton<IRabbitMqConnectionManager>(_ => rabbitManagerMock.Object);
 
-                var initDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer));
-                services.Remove(initDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer)));
                 services.AddSingleton<IRabbitMqInitializer>(_ => rabbitInitializerMock.Object);
 
-                var npgsqlFactoryDescriptor = services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory));
-                services.Remove(npgsqlFactoryDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory)));
                 var npgsqlFactoryMock = new Mock<INpgsqlConnectionFactory>();
                 npgsqlFactoryMock.Setup(f => f.Create()).Throws(new NpgsqlException("Test: DB not available"));
                 services.AddSingleton<INpgsqlConnectionFactory>(_ => npgsqlFactoryMock.Object);
@@ -93,12 +88,13 @@ public class GetJobsEndpointTests : IDisposable
     }
 
     [Fact]
-    public async Task GetJobs_NoFilter_ReturnsAllJobs()
+    public async Task GetJobs_NoFilter_ReturnsAllNonArchivedJobs()
     {
         var factory = CreateFactory();
         await SeedAsync(factory,
             new Job { Total = 2, Status = JobStatus.Queued },
-            new Job { Total = 1, Status = JobStatus.Printing });
+            new Job { Total = 1, Status = JobStatus.Printing },
+            new Job { Total = 1, Status = JobStatus.Archived });
 
         var response = await factory.CreateClient().GetAsync("/jobs");
 
@@ -127,20 +123,23 @@ public class GetJobsEndpointTests : IDisposable
     }
 
     [Fact]
-    public async Task GetJobs_LimitOffset_Paginates()
+    public async Task GetJobs_LimitOffset_PaginatesAndCapsMaxLimit()
     {
         var factory = CreateFactory();
-        await SeedAsync(factory,
-            new Job { Total = 1, Status = JobStatus.Queued },
-            new Job { Total = 1, Status = JobStatus.Queued },
-            new Job { Total = 1, Status = JobStatus.Queued });
+        var jobs = Enumerable.Range(0, 120).Select(_ => new Job { Total = 1, Status = JobStatus.Queued }).ToArray();
+        await SeedAsync(factory, jobs);
 
-        var response = await factory.CreateClient().GetAsync("/jobs?limit=2&offset=1");
+        var capped = await (await factory.CreateClient().GetAsync("/jobs?limit=500"))
+            .Content.ReadFromJsonAsync<JobListResponse>();
+        Assert.NotNull(capped);
+        Assert.Equal(120, capped.Total);
+        Assert.Equal(100, capped.Jobs.Count);
 
-        var body = await response.Content.ReadFromJsonAsync<JobListResponse>();
-        Assert.NotNull(body);
-        Assert.Equal(3, body.Total);
-        Assert.Equal(2, body.Jobs.Count);
+        var paged = await (await factory.CreateClient().GetAsync("/jobs?limit=2&offset=1"))
+            .Content.ReadFromJsonAsync<JobListResponse>();
+        Assert.NotNull(paged);
+        Assert.Equal(120, paged.Total);
+        Assert.Equal(2, paged.Jobs.Count);
     }
 
     [Fact]
@@ -163,10 +162,10 @@ public class GetJobsEndpointTests : IDisposable
     }
 
     [Fact]
-    public async Task GetJobs_ResponseShape_CorrectFields()
+    public async Task GetJobs_ResponseShape_IncludesErrorField()
     {
         var factory = CreateFactory();
-        await SeedAsync(factory, new Job { Total = 3, Printed = 1, RetryCount = 0, Status = JobStatus.Printing });
+        await SeedAsync(factory, new Job { Total = 3, Printed = 1, RetryCount = 2, Status = JobStatus.Error, Error = "Out of paper" });
 
         var response = await factory.CreateClient().GetAsync("/jobs");
 
@@ -174,24 +173,26 @@ public class GetJobsEndpointTests : IDisposable
         Assert.NotNull(body);
         var job = Assert.Single(body.Jobs);
         Assert.NotEqual(Guid.Empty, job.Id);
-        Assert.Equal("printing", job.Status);
+        Assert.Equal("error", job.Status);
+        Assert.Equal("Out of paper", job.Error);
         Assert.Equal(3, job.Total);
         Assert.Equal(1, job.Printed);
-        Assert.Equal(0, job.RetryCount);
+        Assert.Equal(2, job.RetryCount);
     }
 
     [Fact]
-    public async Task GetJobById_ReturnsJobWithPhotos()
+    public async Task GetJobById_ReturnsOrderedPhotosWithThumbnailUrlAndError()
     {
         var factory = CreateFactory();
         var job = new Job
         {
             Total = 2,
-            Status = JobStatus.Queued,
+            Status = JobStatus.Error,
+            Error = "Paper jam",
             Photos =
             [
-                new JobPhoto { PhotoStorageKey = "full/abc.jpg", Copies = 2 },
-                new JobPhoto { PhotoStorageKey = "full/def.jpg", Copies = 1 }
+                new JobPhoto { PhotoStorageKey = "full/second.jpg", Copies = 1, Order = 1 },
+                new JobPhoto { PhotoStorageKey = "full/first.jpg", Copies = 2, Order = 0 }
             ]
         };
         await SeedAsync(factory, job);
@@ -199,13 +200,18 @@ public class GetJobsEndpointTests : IDisposable
         var response = await factory.CreateClient().GetAsync($"/jobs/{job.Id}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var body = await response.Content.ReadFromJsonAsync<JobDetailResponse>();
+        var body = await response.Content.ReadFromJsonAsync<JobDetailDto>();
         Assert.NotNull(body);
         Assert.Equal(job.Id, body.Id);
-        Assert.Equal("queued", body.Status);
-        Assert.Equal(2, body.Photos.Count);
-        Assert.Contains(body.Photos, p => p.PhotoStorageKey == "full/abc.jpg" && p.Copies == 2);
-        Assert.Contains(body.Photos, p => p.PhotoStorageKey == "full/def.jpg" && p.Copies == 1);
+        Assert.Equal("error", body.Status);
+        Assert.Equal("Paper jam", body.Error);
+        Assert.Equal(["full/first.jpg", "full/second.jpg"], body.Photos.Select(p => p.PhotoStorageKey));
+        Assert.All(body.Photos, p =>
+        {
+            Assert.NotEmpty(p.Url);
+            Assert.NotNull(p.ThumbnailUrl);
+            Assert.Contains("/low/", p.ThumbnailUrl);
+        });
     }
 
     [Fact]

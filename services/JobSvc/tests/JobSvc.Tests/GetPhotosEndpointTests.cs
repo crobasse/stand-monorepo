@@ -17,9 +17,6 @@ namespace JobSvc.Tests;
 
 public class GetPhotosEndpointTests : IDisposable
 {
-    private record PhotoListResponse(List<PhotoEntry> Photos, int Total);
-    private record PhotoEntry(string Key, string Url);
-
     private readonly List<WebApplicationFactory<Program>> _factories = [];
 
     public void Dispose()
@@ -30,14 +27,24 @@ public class GetPhotosEndpointTests : IDisposable
 
     private WebApplicationFactory<Program> CreateFactory(
         IEnumerable<Item>? minioItems = null,
-        string presignedUrlBase = "https://minio.example.com")
+        string presignedUrlBase = "https://minio.example.com",
+        bool failStorage = false)
     {
         var items = (minioItems ?? []).ToList();
 
         var bucketMock = new Mock<IBucketOperations>();
-        bucketMock
-            .Setup(b => b.ListObjectsEnumAsync(It.IsAny<ListObjectsArgs>(), It.IsAny<CancellationToken>()))
-            .Returns(AsyncEnumerable(items));
+        if (failStorage)
+        {
+            bucketMock
+                .Setup(b => b.ListObjectsEnumAsync(It.IsAny<ListObjectsArgs>(), It.IsAny<CancellationToken>()))
+                .Throws(new HttpRequestException("Storage unreachable"));
+        }
+        else
+        {
+            bucketMock
+                .Setup(b => b.ListObjectsEnumAsync(It.IsAny<ListObjectsArgs>(), It.IsAny<CancellationToken>()))
+                .Returns(AsyncEnumerable(items));
+        }
 
         var objectsMock = new Mock<IObjectOperations>();
         objectsMock
@@ -72,33 +79,28 @@ public class GetPhotosEndpointTests : IDisposable
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("ConnectionStrings:Postgres", "Host=localhost");
-            builder.UseSetting("RabbitMq:Uri", "amqp://guest:guest@localhost/");
+            builder.UseSetting("RabbitMq:Uri", "amqp://test:test@localhost/");
             builder.UseSetting("MinIO:Endpoint", "localhost:9000");
-            builder.UseSetting("MinIO:AccessKey", "minioadmin");
-            builder.UseSetting("MinIO:SecretKey", "minioadmin");
+            builder.UseSetting("MinIO:AccessKey", "testkey");
+            builder.UseSetting("MinIO:SecretKey", "testsecret");
             builder.UseSetting("MinIO:Bucket", "photostand");
 
             builder.ConfigureServices(services =>
             {
-                var dbDescriptor = services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>));
-                services.Remove(dbDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(DbContextOptions<JobDbContext>)));
                 services.AddDbContext<JobDbContext>(options => options.UseInMemoryDatabase(dbName));
 
-                var managerDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager));
-                services.Remove(managerDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqConnectionManager)));
                 services.AddSingleton<IRabbitMqConnectionManager>(_ => rabbitManagerMock.Object);
 
-                var initDescriptor = services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer));
-                services.Remove(initDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(IRabbitMqInitializer)));
                 services.AddSingleton<IRabbitMqInitializer>(_ => rabbitInitializerMock.Object);
 
-                var npgsqlFactoryDescriptor = services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory));
-                services.Remove(npgsqlFactoryDescriptor);
+                services.Remove(services.Single(d => d.ServiceType == typeof(INpgsqlConnectionFactory)));
                 var npgsqlFactoryMock = new Mock<INpgsqlConnectionFactory>();
                 npgsqlFactoryMock.Setup(f => f.Create()).Throws(new NpgsqlException("Test: DB not available"));
                 services.AddSingleton<INpgsqlConnectionFactory>(_ => npgsqlFactoryMock.Object);
 
-                // Replace MinIO services
                 services.Remove(services.Single(d => d.ServiceType == typeof(IMinioClient)));
                 services.Remove(services.Single(d => d.ServiceType == typeof(IBucketOperations)));
                 services.Remove(services.Single(d => d.ServiceType == typeof(IObjectOperations)));
@@ -186,23 +188,22 @@ public class GetPhotosEndpointTests : IDisposable
     }
 
     [Fact]
-    public async Task GetPhotos_LimitAndOffset_ReturnCorrectSlice()
+    public async Task GetPhotos_LimitAndOffset_ReturnCorrectSliceAndCapMaxLimit()
     {
-        var factory = CreateFactory([
-            MakeItem("low/a.jpg"),
-            MakeItem("low/b.jpg"),
-            MakeItem("low/c.jpg"),
-            MakeItem("low/d.jpg"),
-        ]);
+        var items = Enumerable.Range(1, 120).Select(i => MakeItem($"low/{i:D3}.jpg")).ToList();
+        var factory = CreateFactory(items);
 
-        var body = await (await factory.CreateClient().GetAsync("/photos?limit=2&offset=1"))
+        var capped = await (await factory.CreateClient().GetAsync("/photos?limit=500"))
             .Content.ReadFromJsonAsync<PhotoListResponse>();
+        Assert.NotNull(capped);
+        Assert.Equal(120, capped.Total);
+        Assert.Equal(100, capped.Photos.Count);
 
-        Assert.NotNull(body);
-        Assert.Equal(4, body.Total);
-        Assert.Equal(2, body.Photos.Count);
-        Assert.Equal("low/b.jpg", body.Photos[0].Key);
-        Assert.Equal("low/c.jpg", body.Photos[1].Key);
+        var sliced = await (await factory.CreateClient().GetAsync("/photos?limit=2&offset=1"))
+            .Content.ReadFromJsonAsync<PhotoListResponse>();
+        Assert.NotNull(sliced);
+        Assert.Equal(120, sliced.Total);
+        Assert.Equal(["low/002.jpg", "low/003.jpg"], sliced.Photos.Select(p => p.Key));
     }
 
     [Fact]
@@ -234,5 +235,15 @@ public class GetPhotosEndpointTests : IDisposable
         Assert.NotNull(body);
         Assert.Equal(["low/a.jpg", "low/b.jpg", "low/c.jpg"],
             body.Photos.Select(p => p.Key).ToList());
+    }
+
+    [Fact]
+    public async Task GetPhotos_WhenStorageUnavailable_Returns503()
+    {
+        var factory = CreateFactory(failStorage: true);
+
+        var response = await factory.CreateClient().GetAsync("/photos");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
     }
 }

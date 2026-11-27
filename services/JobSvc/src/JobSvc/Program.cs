@@ -4,8 +4,11 @@ using JobSvc.Consumers;
 using JobSvc.Data;
 using JobSvc.Listeners;
 using JobSvc.Models;
+using JobSvc.Validation;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.Options;
 using Minio;
 using Minio.ApiEndpoints;
@@ -14,19 +17,37 @@ using RabbitMQ.Client;
 
 var builder = WebApplication.CreateBuilder(args);
 
+JobSvcConfiguration.InsertLocalJsonBeforeOverrides(builder.Configuration);
+
+if (!builder.Environment.IsDevelopment())
+{
+    builder.Logging.ClearProviders();
+    builder.Logging.AddJsonConsole(options =>
+    {
+        options.IncludeScopes = true;
+        options.TimestampFormat = "yyyy-MM-ddTHH:mm:ss.fffZ";
+        options.UseUtcTimestamp = true;
+    });
+}
+
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
     {
         var origins = builder.Configuration["Cors:AllowedOrigins"];
-        if (string.IsNullOrEmpty(origins) || origins == "*")
+        if (string.IsNullOrWhiteSpace(origins) || origins.Trim() == "*")
+        {
             policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader();
+        }
         else
-            policy.WithOrigins(origins.Split(',')).AllowAnyMethod().AllowAnyHeader();
+        {
+            var parsed = origins.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            policy.WithOrigins(parsed).AllowAnyMethod().AllowAnyHeader();
+        }
     });
 });
 
-// Register and validate database configuration
+// Database configuration
 builder.Services.AddOptions<DatabaseOptions>()
     .Bind(builder.Configuration.GetSection(DatabaseOptions.SectionName))
     .ValidateDataAnnotations()
@@ -35,10 +56,17 @@ builder.Services.AddOptions<DatabaseOptions>()
 builder.Services.AddDbContext<JobDbContext>((sp, options) =>
 {
     var dbOptions = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;
-    options.UseNpgsql(dbOptions.Postgres);
+    options.UseNpgsql(dbOptions.Postgres, npgsql =>
+    {
+        npgsql.EnableRetryOnFailure(
+            maxRetryCount: 3,
+            maxRetryDelay: TimeSpan.FromSeconds(5),
+            errorCodesToAdd: null);
+        npgsql.CommandTimeout(30);
+    });
 });
 
-// Register RabbitMQ options and manager
+// RabbitMQ options, connection manager & publisher
 builder.Services.AddOptions<RabbitMqOptions>()
     .Bind(builder.Configuration.GetSection(RabbitMqOptions.SectionName))
     .ValidateDataAnnotations()
@@ -50,27 +78,34 @@ builder.Services.AddSingleton<IConnectionFactory>(sp =>
     return new ConnectionFactory
     {
         Uri = new Uri(options.Uri),
-        AutomaticRecoveryEnabled = true
+        AutomaticRecoveryEnabled = true,
+        RequestedHeartbeat = TimeSpan.FromSeconds(30),
+        NetworkRecoveryInterval = TimeSpan.FromSeconds(5)
     };
 });
 builder.Services.AddSingleton<IRabbitMqConnectionManager, RabbitMqConnectionManager>();
 builder.Services.AddSingleton<IRabbitMqInitializer, RabbitMqInitializer>();
+builder.Services.AddSingleton<IPrintJobPublisher, PrintJobPublisher>();
 builder.Services.AddHostedService<PrintStatusConsumer>();
 
+// Watchdog
 builder.Services.AddOptions<WatchdogOptions>()
     .Bind(builder.Configuration.GetSection(WatchdogOptions.SectionName))
     .ValidateDataAnnotations()
     .ValidateOnStart();
 builder.Services.AddHostedService<StuckJobsWatchdog>();
 
+// PostgreSQL LISTEN/NOTIFY -> SSE broadcaster
 builder.Services.AddSingleton<INpgsqlConnectionFactory, NpgsqlConnectionFactory>();
 builder.Services.AddSingleton(_ => Channel.CreateUnbounded<StatusUpdate>());
 builder.Services.AddSingleton(sp => sp.GetRequiredService<Channel<StatusUpdate>>().Writer);
 builder.Services.AddSingleton(sp => sp.GetRequiredService<Channel<StatusUpdate>>().Reader);
 builder.Services.AddSingleton<StatusUpdateBroadcaster>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<StatusUpdateBroadcaster>());
-builder.Services.AddHostedService<JobStatusListener>();
+builder.Services.AddSingleton<JobStatusListener>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<JobStatusListener>());
 
+// MinIO / RustFS S3 clients with explicit timeouts
 builder.Services.AddOptions<MinioOptions>()
     .Bind(builder.Configuration.GetSection(MinioOptions.SectionName))
     .ValidateDataAnnotations()
@@ -84,6 +119,7 @@ builder.Services.AddSingleton<IMinioClient>(sp =>
         .WithCredentials(opts.AccessKey, opts.SecretKey)
         .WithRegion(opts.Region)
         .WithSSL(opts.UseSSL)
+        .WithTimeout(opts.RequestTimeoutSeconds * 1000)
         .Build();
 });
 builder.Services.AddSingleton<IBucketOperations>(sp => (IBucketOperations)sp.GetRequiredService<IMinioClient>());
@@ -97,7 +133,8 @@ builder.Services.AddSingleton<IObjectOperations>(sp =>
         .WithEndpoint(opts.PublicEndpoint)
         .WithCredentials(opts.AccessKey, opts.SecretKey)
         .WithRegion(opts.Region)
-        .WithSSL(opts.UseSSL)
+        .WithSSL(opts.PublicUseSSL ?? opts.UseSSL)
+        .WithTimeout(opts.RequestTimeoutSeconds * 1000)
         .Build();
 });
 
@@ -106,16 +143,17 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
-// Ensure database is migrated on startup with retries (matching ingest-svc's robustness)
+// Ensure database is migrated and RabbitMQ topology initialized on startup with capped backoff
 using (var scope = app.Services.CreateScope())
 {
     var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
     var db = scope.ServiceProvider.GetRequiredService<JobDbContext>();
     var rabbitInitializer = scope.ServiceProvider.GetRequiredService<IRabbitMqInitializer>();
-    
+
     var retryCount = 0;
     const int maxRetries = 10;
     var delay = TimeSpan.FromSeconds(2);
+    var maxDelay = TimeSpan.FromSeconds(30);
 
     while (true)
     {
@@ -127,8 +165,9 @@ using (var scope = app.Services.CreateScope())
             else
                 await db.Database.EnsureCreatedAsync();
             logger.LogInformation("Database migrations applied successfully.");
-            
-            await rabbitInitializer.InitializeAsync();
+
+            using var initCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await rabbitInitializer.InitializeAsync(initCts.Token);
             break;
         }
         catch (Exception ex) when (retryCount < maxRetries)
@@ -136,73 +175,152 @@ using (var scope = app.Services.CreateScope())
             retryCount++;
             logger.LogWarning(ex, "Startup initialization attempt {Attempt} failed. Retrying in {Delay}...", retryCount, delay);
             await Task.Delay(delay);
-            delay = delay * 2; // Exponential backoff
+            delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, maxDelay.TotalSeconds));
         }
     }
 }
 
+// Correlation ID & structured logging scope middleware
+app.Use(async (context, next) =>
+{
+    const string headerName = "X-Request-ID";
+    string correlationId = context.Request.Headers.TryGetValue(headerName, out var incoming)
+        && !string.IsNullOrWhiteSpace(incoming)
+            ? incoming.ToString()
+            : Guid.NewGuid().ToString("N");
+
+    context.TraceIdentifier = correlationId;
+    context.Response.Headers[headerName] = correlationId;
+
+    var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
+    using (logger.BeginScope(new Dictionary<string, object?>
+    {
+        ["service_name"] = "job-svc",
+        ["correlation_id"] = correlationId
+    }))
+    {
+        await next();
+    }
+});
+
 app.UseCors();
-app.UseSwagger();
-app.UseSwaggerUI(c => c.RoutePrefix = string.Empty);
 
-app.MapGet("/health", () => Results.Ok());
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(c => c.RoutePrefix = string.Empty);
+}
 
-app.MapPost("/jobs", async (
-    [FromBody] CreateJobRequest request,
+// Liveness probe
+app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
+
+// Readiness probe verifying PostgreSQL, RabbitMQ, S3 and LISTEN connection
+app.MapGet("/ready", async (
     JobDbContext db,
     IRabbitMqConnectionManager rabbitManager,
-    ILogger<Program> logger) =>
+    IBucketOperations bucket,
+    IOptions<MinioOptions> minioOptions,
+    JobStatusListener listener,
+    CancellationToken ct) =>
 {
-    if (request.Photos.Count == 0)
+    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+    var checkCt = timeoutCts.Token;
+
+    bool dbHealthy;
+    try
     {
-        return Results.BadRequest("At least one photo is required.");
+        dbHealthy = await db.Database.CanConnectAsync(checkCt);
+    }
+    catch
+    {
+        dbHealthy = false;
     }
 
+    bool rabbitHealthy = rabbitManager.IsConnected;
+
+    bool storageHealthy;
+    try
+    {
+        storageHealthy = await bucket.BucketExistsAsync(
+            new BucketExistsArgs().WithBucket(minioOptions.Value.Bucket),
+            checkCt);
+    }
+    catch
+    {
+        storageHealthy = false;
+    }
+
+    bool listenerHealthy = listener.IsListening;
+    bool allCoreHealthy = dbHealthy && rabbitHealthy && storageHealthy;
+
+    var body = new
+    {
+        status = allCoreHealthy ? (listenerHealthy ? "ready" : "degraded") : "unhealthy",
+        checks = new
+        {
+            postgres = dbHealthy ? "healthy" : "unhealthy",
+            rabbitmq = rabbitHealthy ? "healthy" : "unhealthy",
+            storage = storageHealthy ? "healthy" : "unhealthy",
+            listener = listenerHealthy ? "healthy" : "degraded"
+        }
+    };
+
+    return allCoreHealthy
+        ? Results.Ok(body)
+        : Results.Json(body, statusCode: StatusCodes.Status503ServiceUnavailable);
+});
+
+const int MaxPageLimit = 100;
+
+app.MapPost("/jobs", async (
+    [FromBody] CreateJobRequest? request,
+    HttpContext httpContext,
+    JobDbContext db,
+    IPrintJobPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    string? validationError = JobRequestValidator.ValidateCreateJob(request);
+    if (validationError is not null)
+    {
+        return Results.BadRequest(validationError);
+    }
+
+    var validRequest = request!;
     var job = new Job
     {
-        Total = request.Photos.Count,
+        Total = validRequest.Photos.Count,
         Status = JobStatus.Queued,
-        TicketNumber = request.TicketNumber,
-        Photos = request.Photos.Select(p => new JobPhoto
+        TicketNumber = validRequest.TicketNumber,
+        Photos = validRequest.Photos.Select((p, index) => new JobPhoto
         {
             PhotoStorageKey = p.PhotoStorageKey,
-            Copies = p.Copies
+            Copies = p.Copies,
+            Order = index
         }).ToList()
     };
 
     db.Jobs.Add(job);
-    await db.SaveChangesAsync();
+    await db.SaveChangesAsync(ct);
 
     try
     {
-        var connection = await rabbitManager.GetConnectionAsync();
-        using var channel = await connection.CreateChannelAsync();
+        var message = new PrintJobMessage(
+            job.Id,
+            validRequest.Photos.Select(p => new PrintJobPhoto(p.PhotoStorageKey, p.Copies)).ToList(),
+            StartFromIndex: 0);
 
-        var message = new
-        {
-            JobId = job.Id,
-            Photos = request.Photos,
-            StartFromIndex = 0
-        };
-
-        var body = JsonSerializer.SerializeToUtf8Bytes(message, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
-
-        await channel.BasicPublishAsync(
-            exchange: RabbitMqInitializer.ExchangeName,
-            routingKey: RabbitMqInitializer.PrintJobsQueue,
-            body: body);
-
+        await publisher.PublishAsync(message, httpContext.TraceIdentifier, ct);
         logger.LogInformation("Job {JobId} created and published to RabbitMQ.", job.Id);
     }
     catch (Exception ex)
     {
-        // Even if RabbitMQ publication fails, the job is in DB. 
-        // In a real scenario, we might want to handle this with an outbox pattern,
-        // but for this issue, we just log it.
-        logger.LogError(ex, "Failed to publish job {JobId} to RabbitMQ.", job.Id);
+        // Job is persisted as 'queued'; StuckJobsWatchdog will automatically rescue and republish it.
+        logger.LogError(ex, "Failed to publish job {JobId} to RabbitMQ; watchdog will retry.", job.Id);
     }
 
-    return Results.Created($"/jobs/{job.Id}", new JobResponse(job.Id, job.Status.ToString().ToLower(), job.CreatedAt));
+    return Results.Created($"/jobs/{job.Id}", new JobResponse(job.Id, job.Status.ToString().ToLowerInvariant(), job.CreatedAt));
 });
 
 app.MapGet("/jobs", async (
@@ -213,15 +331,15 @@ app.MapGet("/jobs", async (
     JobDbContext db,
     CancellationToken ct) =>
 {
-    var effectiveLimit = limit is null or <= 0 ? 50 : limit.Value;
+    var effectiveLimit = Math.Clamp(limit is null or <= 0 ? 50 : limit.Value, 1, MaxPageLimit);
     var effectiveOffset = offset is null or < 0 ? 0 : offset.Value;
 
-    var query = db.Jobs.Where(j => j.Status != JobStatus.Archived).AsQueryable();
+    var query = db.Jobs.AsNoTracking().Where(j => j.Status != JobStatus.Archived);
 
     if (!string.IsNullOrEmpty(status))
     {
-        var statuses = status.Split(',')
-            .Select(s => Enum.TryParse<JobStatus>(s.Trim(), true, out var js) ? js : (JobStatus?)null)
+        var statuses = status.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => Enum.TryParse<JobStatus>(s, true, out var js) ? js : (JobStatus?)null)
             .Where(s => s.HasValue)
             .Select(s => s!.Value)
             .ToList();
@@ -232,14 +350,15 @@ app.MapGet("/jobs", async (
 
     var total = await query.CountAsync(ct);
 
-    if (sort == "status")
-    {
-        query = query.OrderBy(j =>
-            j.Status == JobStatus.Printing ? 0 :
-            j.Status == JobStatus.Requeued ? 1 :
-            j.Status == JobStatus.Queued ? 2 :
-            j.Status == JobStatus.Error ? 3 : 4);
-    }
+    query = sort == "status"
+        ? query
+            .OrderBy(j =>
+                j.Status == JobStatus.Printing ? 0 :
+                j.Status == JobStatus.Requeued ? 1 :
+                j.Status == JobStatus.Queued ? 2 :
+                j.Status == JobStatus.Error ? 3 : 4)
+            .ThenByDescending(j => j.CreatedAt)
+        : query.OrderByDescending(j => j.CreatedAt);
 
     var jobs = await query
         .Skip(effectiveOffset)
@@ -252,7 +371,8 @@ app.MapGet("/jobs", async (
             j.RetryCount,
             j.TicketNumber,
             j.CreatedAt,
-            j.UpdatedAt))
+            j.UpdatedAt,
+            j.Error))
         .ToListAsync(ct);
 
     return Results.Ok(new JobListResponse(jobs, total));
@@ -263,36 +383,64 @@ app.MapGet("/jobs/{jobId:guid}", async (
     JobDbContext db,
     IObjectOperations objects,
     IOptions<MinioOptions> minioOptions,
+    ILogger<Program> logger,
     CancellationToken ct) =>
 {
     var job = await db.Jobs
-        .Include(j => j.Photos)
+        .AsNoTracking()
+        .Include(j => j.Photos.OrderBy(p => p.Order))
         .FirstOrDefaultAsync(j => j.Id == jobId, ct);
 
     if (job is null)
         return Results.NotFound();
 
     var opts = minioOptions.Value;
-    var photos = await Task.WhenAll(job.Photos.Select(async p =>
-    {
-        var presignArgs = new PresignedGetObjectArgs()
-            .WithBucket(opts.Bucket)
-            .WithObject(p.PhotoStorageKey)
-            .WithExpiry(3600);
-        var url = await objects.PresignedGetObjectAsync(presignArgs);
-        return new JobPhotoDto(p.PhotoStorageKey, p.Copies, url);
-    }));
+    var orderedPhotos = job.Photos.OrderBy(p => p.Order).ToList();
 
-    return Results.Ok(new JobDetailDto(
-        job.Id,
-        job.Status.ToString().ToLower(),
-        job.Total,
-        job.Printed,
-        job.RetryCount,
-        job.TicketNumber,
-        job.CreatedAt,
-        job.UpdatedAt,
-        [.. photos]));
+    try
+    {
+        var photos = await Task.WhenAll(orderedPhotos.Select(async p =>
+        {
+            var presignArgs = new PresignedGetObjectArgs()
+                .WithBucket(opts.Bucket)
+                .WithObject(p.PhotoStorageKey)
+                .WithExpiry(opts.PresignedUrlExpirySeconds);
+            var url = await objects.PresignedGetObjectAsync(presignArgs);
+
+            string? thumbnailUrl = null;
+            string? thumbKey = JobRequestValidator.ToThumbnailKey(p.PhotoStorageKey);
+            if (thumbKey is not null)
+            {
+                var thumbArgs = new PresignedGetObjectArgs()
+                    .WithBucket(opts.Bucket)
+                    .WithObject(thumbKey)
+                    .WithExpiry(opts.PresignedUrlExpirySeconds);
+                thumbnailUrl = await objects.PresignedGetObjectAsync(thumbArgs);
+            }
+
+            return new JobPhotoDto(p.PhotoStorageKey, p.Copies, url, thumbnailUrl);
+        }));
+
+        return Results.Ok(new JobDetailDto(
+            job.Id,
+            job.Status.ToString().ToLowerInvariant(),
+            job.Total,
+            job.Printed,
+            job.RetryCount,
+            job.TicketNumber,
+            job.CreatedAt,
+            job.UpdatedAt,
+            [.. photos],
+            job.Error));
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        logger.LogError(ex, "Failed to generate presigned URLs for job {JobId}.", jobId);
+        return Results.Problem(
+            title: "Storage unavailable",
+            detail: "Unable to sign photo URLs from object storage.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 });
 
 app.MapPatch("/jobs/{jobId:guid}/archive", async (Guid jobId, JobDbContext db, CancellationToken ct) =>
@@ -304,7 +452,23 @@ app.MapPatch("/jobs/{jobId:guid}/archive", async (Guid jobId, JobDbContext db, C
 
     job.Status = JobStatus.Archived;
     job.UpdatedAt = DateTimeOffset.UtcNow;
-    await db.SaveChangesAsync(ct);
+
+    if (db.Database.IsRelational())
+    {
+        var payload = JobStatusTransitions.BuildNotifyPayload(job);
+        var strategy = db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await db.SaveChangesAsync(ct);
+            await db.Database.ExecuteSqlAsync($"SELECT pg_notify('job_status', {payload})", ct);
+            await tx.CommitAsync(ct);
+        });
+    }
+    else
+    {
+        await db.SaveChangesAsync(ct);
+    }
 
     return Results.NoContent();
 });
@@ -315,47 +479,60 @@ app.MapGet("/photos", async (
     IBucketOperations bucket,
     IObjectOperations objects,
     IOptions<MinioOptions> minioOptions,
+    ILogger<Program> logger,
     CancellationToken ct) =>
 {
     var opts = minioOptions.Value;
-    var effectiveLimit = limit is null or <= 0 ? 50 : limit.Value;
+    var effectiveLimit = Math.Clamp(limit is null or <= 0 ? 50 : limit.Value, 1, MaxPageLimit);
     var effectiveOffset = offset is null or < 0 ? 0 : offset.Value;
 
-    var listArgs = new ListObjectsArgs()
-        .WithBucket(opts.Bucket)
-        .WithPrefix("low/")
-        .WithRecursive(true);
-
-    var allItems = new List<(string Key, DateTime? LastModified)>();
-    await foreach (var item in bucket.ListObjectsEnumAsync(listArgs, ct))
+    try
     {
-        if (!item.IsDir)
-            allItems.Add((item.Key, item.LastModifiedDateTime));
-    }
-
-    allItems.Sort((a, b) =>
-    {
-        var cmp = (b.LastModified ?? DateTime.MinValue).CompareTo(a.LastModified ?? DateTime.MinValue);
-        return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Key, b.Key);
-    });
-    var allKeys = allItems.Select(i => i.Key).ToList();
-    var total = allKeys.Count;
-    var page = allKeys.Skip(effectiveOffset).Take(effectiveLimit).ToList();
-
-    var photos = await Task.WhenAll(page.Select(async key =>
-    {
-        var presignArgs = new PresignedGetObjectArgs()
+        var listArgs = new ListObjectsArgs()
             .WithBucket(opts.Bucket)
-            .WithObject(key)
-            .WithExpiry(3600);
-        var url = await objects.PresignedGetObjectAsync(presignArgs);
-        return new PhotoEntry(key, url);
-    }));
+            .WithPrefix("low/")
+            .WithRecursive(true);
 
-    return Results.Ok(new PhotoListResponse([.. photos], total));
+        var allItems = new List<(string Key, DateTime? LastModified)>();
+        await foreach (var item in bucket.ListObjectsEnumAsync(listArgs, ct))
+        {
+            if (!item.IsDir)
+                allItems.Add((item.Key, item.LastModifiedDateTime));
+        }
+
+        allItems.Sort((a, b) =>
+        {
+            var cmp = (b.LastModified ?? DateTime.MinValue).CompareTo(a.LastModified ?? DateTime.MinValue);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Key, b.Key);
+        });
+
+        var total = allItems.Count;
+        var page = allItems.Skip(effectiveOffset).Take(effectiveLimit).Select(i => i.Key).ToList();
+
+        var photos = await Task.WhenAll(page.Select(async key =>
+        {
+            var presignArgs = new PresignedGetObjectArgs()
+                .WithBucket(opts.Bucket)
+                .WithObject(key)
+                .WithExpiry(opts.PresignedUrlExpirySeconds);
+            var url = await objects.PresignedGetObjectAsync(presignArgs);
+            return new PhotoEntry(key, url);
+        }));
+
+        return Results.Ok(new PhotoListResponse([.. photos], total));
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        logger.LogError(ex, "Failed to list or sign photos from object storage.");
+        return Results.Problem(
+            title: "Storage unavailable",
+            detail: "Unable to list photos from object storage.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 });
 
 var sseOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+var sseHeartbeatInterval = TimeSpan.FromSeconds(15);
 
 app.MapGet("/jobs/{jobId:guid}/stream", async (
     Guid jobId,
@@ -364,7 +541,8 @@ app.MapGet("/jobs/{jobId:guid}/stream", async (
     HttpResponse response,
     CancellationToken ct) =>
 {
-    var (subscriptionId, reader) = broadcaster.Subscribe();
+    var jobIdStr = jobId.ToString();
+    var (subscriptionId, reader) = broadcaster.Subscribe(jobIdStr);
     try
     {
         var job = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
@@ -376,30 +554,50 @@ app.MapGet("/jobs/{jobId:guid}/stream", async (
         response.Headers["X-Accel-Buffering"] = "no";
 
         var initial = new StatusUpdate(
-            jobId.ToString(),
-            job.Status.ToString().ToLower(),
+            jobIdStr,
+            job.Status.ToString().ToLowerInvariant(),
             job.Printed,
             job.Total,
             job.Error);
 
         await WriteSseEventAsync(response, initial, ct);
 
-        if (initial.Status is "done" or "error")
+        if (JobStatusTransitions.IsTerminalSseStatus(initial.Status))
             return Results.Empty;
 
-        var jobIdStr = jobId.ToString();
-
-        await foreach (var update in reader.ReadAllAsync(ct))
+        while (!ct.IsCancellationRequested)
         {
-            if (update.JobId != jobIdStr)
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            heartbeatCts.CancelAfter(sseHeartbeatInterval);
+
+            bool hasData;
+            try
+            {
+                hasData = await reader.WaitToReadAsync(heartbeatCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await response.WriteAsync(": keepalive\n\n", ct);
+                await response.Body.FlushAsync(ct);
                 continue;
+            }
 
-            await WriteSseEventAsync(response, update, ct);
-
-            if (update.Status is "done" or "error")
+            if (!hasData)
                 break;
+
+            while (reader.TryRead(out var update))
+            {
+                await WriteSseEventAsync(response, update, ct);
+
+                if (JobStatusTransitions.IsTerminalSseStatus(update.Status))
+                    return Results.Empty;
+            }
         }
 
+        return Results.Empty;
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
         return Results.Empty;
     }
     finally
@@ -417,3 +615,33 @@ async Task WriteSseEventAsync(HttpResponse response, StatusUpdate update, Cancel
 }
 
 public partial class Program { }
+
+internal static class JobSvcConfiguration
+{
+    internal static void InsertLocalJsonBeforeOverrides(IConfigurationBuilder configuration, string fileName = "appsettings.local.json")
+    {
+        var localSource = new JsonConfigurationSource
+        {
+            Path = fileName,
+            Optional = true,
+            ReloadOnChange = false
+        };
+        localSource.ResolveFileProvider();
+
+        int insertIndex = 0;
+        for (int i = 0; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource)
+            {
+                insertIndex = i;
+                break;
+            }
+            if (configuration.Sources[i] is JsonConfigurationSource)
+            {
+                insertIndex = i + 1;
+            }
+        }
+
+        configuration.Sources.Insert(insertIndex, localSource);
+    }
+}
