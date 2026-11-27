@@ -26,11 +26,14 @@ public class JobDbContext : DbContext
             entity.Property(e => e.RetryCount).HasDefaultValueSql("0");
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("now()");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("now()");
+            entity.HasIndex(e => new { e.Status, e.UpdatedAt });
         });
 
         modelBuilder.Entity<JobPhoto>(entity =>
         {
             entity.Property(e => e.Id).HasDefaultValueSql("gen_random_uuid()");
+            entity.Property(e => e.Order).HasDefaultValue(0);
+            entity.HasIndex(e => new { e.JobId, e.Order });
         });
     }
 }

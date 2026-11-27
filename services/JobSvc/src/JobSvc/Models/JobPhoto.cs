@@ -19,4 +19,7 @@ public class JobPhoto
 
     [Required]
     public int Copies { get; set; }
+
+    [Required]
+    public int Order { get; set; }
 }

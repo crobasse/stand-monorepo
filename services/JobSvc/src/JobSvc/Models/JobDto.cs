@@ -4,12 +4,12 @@ namespace JobSvc.Models;
 
 public record PhotoRequest(
     [Required] string PhotoStorageKey,
-    [Required, Range(1, int.MaxValue)] int Copies
+    [Required, Range(1, 100)] int Copies
 );
 
 public record CreateJobRequest(
     [Required] List<PhotoRequest> Photos,
-    [Required] int TicketNumber
+    [Required, Range(1, int.MaxValue)] int TicketNumber
 );
 
 public record JobResponse(
@@ -26,7 +26,8 @@ public record JobListItemDto(
     int RetryCount,
     int TicketNumber,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt
+    DateTimeOffset UpdatedAt,
+    string? Error = null
 );
 
 public record JobListResponse(
@@ -37,7 +38,8 @@ public record JobListResponse(
 public record JobPhotoDto(
     string PhotoStorageKey,
     int Copies,
-    string Url
+    string Url,
+    string? ThumbnailUrl = null
 );
 
 public record JobDetailDto(
@@ -49,5 +51,6 @@ public record JobDetailDto(
     int TicketNumber,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    List<JobPhotoDto> Photos
+    List<JobPhotoDto> Photos,
+    string? Error = null
 );
