@@ -1,3 +1,6 @@
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.Options;
 using Minio;
 using PrintSvc;
 using PrintSvc.Printer;
@@ -10,36 +13,94 @@ var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
     Args = args,
     ContentRootPath = AppContext.BaseDirectory
 });
+
+// Insert appsettings.local.json BEFORE environment variables & CLI args so env overrides always win
+PrintSvcConfiguration.InsertLocalJsonBeforeOverrides(builder.Configuration);
+
+builder.Logging.ClearProviders();
+builder.Logging.AddJsonConsole(options =>
+{
+    options.IncludeScopes = true;
+    options.TimestampFormat = "yyyy-MM-ddTHH:mm:ss.fffZ";
+    options.UseUtcTimestamp = true;
+});
+
 builder.Services.AddWindowsService(options =>
 {
     options.ServiceName = "PrintSvc";
 });
+
+builder.Services.AddOptions<BrokerSettings>()
+    .Bind(builder.Configuration.GetSection("Broker"))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services.AddOptions<StorageSettings>()
+    .Bind(builder.Configuration.GetSection("Storage"))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services.AddOptions<PrintingSettings>()
+    .Bind(builder.Configuration.GetSection("Printing"))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
 builder.Services.AddHostedService<Worker>();
-builder.Configuration.AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: true); // Votre fichier
-
-var configuration = builder.Configuration;
-
-builder.Services.Configure<BrokerSettings>(configuration.GetSection("Broker"));
-builder.Services.Configure<StorageSettings>(configuration.GetSection("Storage"));
-builder.Services.Configure<PrintingSettings>(configuration.GetSection("Printing"));
-
 builder.Services.AddSingleton<IResultPublisher, ResultPublisher>();
 builder.Services.AddSingleton<IPhotoDownloader, PhotoDownloader>();
-builder.Services.AddSingleton<IPrintQueueTracker, PrintQueueTracker>();
 
+if (OperatingSystem.IsWindows())
+{
+    builder.Services.AddSingleton<IPrintDispatcher, WindowsPrintDispatcher>();
+    builder.Services.AddSingleton<IPrintQueueTracker, PrintQueueTracker>();
+}
+else
+{
+    builder.Services.AddSingleton<IPrintDispatcher, UnsupportedOsPrintDispatcher>();
+    builder.Services.AddSingleton<IPrintQueueTracker, UnsupportedOsPrintQueueTracker>();
+}
 
-var storageConfig = builder.Configuration.GetSection("Storage").Get<StorageSettings>()
-    ?? throw new InvalidOperationException("Storage configuration is required");
-
-
-builder.Services.AddMinio(configureClient => configureClient
-    .WithEndpoint(storageConfig.Endpoint)
-    .WithCredentials(storageConfig.AccessKey, storageConfig.SecretKey)
-    .WithSSL(storageConfig.UseSSL)
-    .Build());
-
-
+builder.Services.AddSingleton<IMinioClient>(sp =>
+{
+    StorageSettings storageConfig = sp.GetRequiredService<IOptions<StorageSettings>>().Value;
+    return new MinioClient()
+        .WithEndpoint(storageConfig.Endpoint)
+        .WithCredentials(storageConfig.AccessKey, storageConfig.SecretKey)
+        .WithSSL(storageConfig.UseSSL)
+        .WithTimeout(storageConfig.RequestTimeoutSeconds * 1000)
+        .Build();
+});
 
 IHost host = builder.Build();
-
 await host.RunAsync();
+
+internal static class PrintSvcConfiguration
+{
+    internal static void InsertLocalJsonBeforeOverrides(IConfigurationBuilder configuration, string fileName = "appsettings.local.json")
+    {
+        var localSource = new JsonConfigurationSource
+        {
+            Path = fileName,
+            Optional = true,
+            ReloadOnChange = false
+        };
+        localSource.ResolveFileProvider();
+
+        // Place right after the last JsonConfigurationSource (appsettings*.json) and before env/CLI overrides
+        int insertIndex = 0;
+        for (int i = 0; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource)
+            {
+                insertIndex = i;
+                break;
+            }
+            if (configuration.Sources[i] is JsonConfigurationSource)
+            {
+                insertIndex = i + 1;
+            }
+        }
+
+        configuration.Sources.Insert(insertIndex, localSource);
+    }
+}

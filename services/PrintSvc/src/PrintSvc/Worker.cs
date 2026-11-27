@@ -13,16 +13,25 @@ namespace PrintSvc;
 
 public class Worker : BackgroundService
 {
+    private static readonly JsonSerializerOptions JobJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     private readonly BrokerSettings _broker;
     private readonly StorageSettings _storage;
     private readonly PrintingSettings _printing;
     private readonly ILogger<Worker> _logger;
     private readonly IPhotoDownloader _downloader;
     private readonly IResultPublisher _publisher;
+    private readonly IPrintDispatcher _printDispatcher;
     private readonly IPrintQueueTracker _printQueueTracker;
 
+    private readonly SemaphoreSlim _inFlightLock = new(1, 1);
+
     private IConnection? _connection;
-    private IChannel? _channel;
+    private IChannel? _consumeChannel;
+    private IChannel? _publishChannel;
     private CancellationToken _stoppingToken;
 
     public Worker(
@@ -32,6 +41,7 @@ public class Worker : BackgroundService
         ILogger<Worker> logger,
         IPhotoDownloader downloader,
         IResultPublisher publisher,
+        IPrintDispatcher printDispatcher,
         IPrintQueueTracker printQueueTracker)
     {
         _broker = brokerOptions.Value;
@@ -40,6 +50,7 @@ public class Worker : BackgroundService
         _logger = logger;
         _downloader = downloader;
         _publisher = publisher;
+        _printDispatcher = printDispatcher;
         _printQueueTracker = printQueueTracker;
     }
 
@@ -47,8 +58,7 @@ public class Worker : BackgroundService
     {
         try
         {
-            Job? job = JsonSerializer.Deserialize<Job>(message);
-            return job;
+            return JsonSerializer.Deserialize<Job>(message, JobJsonOptions);
         }
         catch (Exception ex)
         {
@@ -66,12 +76,14 @@ public class Worker : BackgroundService
         if (sanitized.Length <= MaxPreviewLength)
             return sanitized;
 
-        return sanitized.Substring(0, MaxPreviewLength) + "...";
+        return sanitized[..MaxPreviewLength] + "...";
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _stoppingToken = stoppingToken;
+
+        _downloader.CleanupOrphanedTempFiles();
 
         var factory = new ConnectionFactory
         {
@@ -79,46 +91,122 @@ public class Worker : BackgroundService
             Port = _broker.Port,
             UserName = _broker.Username,
             Password = _broker.Password,
-            AutomaticRecoveryEnabled = true
+            AutomaticRecoveryEnabled = true,
+            RequestedHeartbeat = TimeSpan.FromSeconds(30),
+            NetworkRecoveryInterval = TimeSpan.FromSeconds(5)
         };
 
         Task<IConnection> brokerTask = ConnectToBrokerAsync(factory, stoppingToken);
         Task storageTask = WaitForStorageAsync(stoppingToken);
-        await Task.WhenAll(brokerTask, storageTask);
-
-        _connection = brokerTask.Result;
-        _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
-
-        _connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
-
-        await _channel.QueueDeclareAsync(
-            queue: _broker.JobsQueue,
-            durable: true,
-            exclusive: false,
-            autoDelete: false,
-            arguments: null);
-
-        var consumer = new AsyncEventingBasicConsumer(_channel);
-        consumer.ReceivedAsync += Consumer_ReceivedAsync;
-
-        await _channel.BasicConsumeAsync(
-            queue: _broker.JobsQueue,
-            autoAck: false,
-            consumer: consumer);
-
-        _logger.LogInformation("Waiting for messages on {Queue}...", _broker.JobsQueue);
 
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
-                await Task.Delay(1000, stoppingToken);
+            await Task.WhenAll(brokerTask, storageTask);
+            _connection = brokerTask.Result;
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            if (brokerTask.IsCompletedSuccessfully)
+            {
+                await brokerTask.Result.DisposeAsync();
+            }
+            return;
+        }
+
+        _connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
+        _connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
+        _connection.ConnectionRecoveryErrorAsync += OnConnectionRecoveryErrorAsync;
+
+        try
+        {
+            _consumeChannel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
+            _publishChannel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
+
+            await _consumeChannel.BasicQosAsync(
+                prefetchSize: 0,
+                prefetchCount: _broker.PrefetchCount,
+                global: false,
+                cancellationToken: stoppingToken);
+
+            if (!string.IsNullOrWhiteSpace(_broker.Exchange))
+            {
+                await _consumeChannel.ExchangeDeclareAsync(
+                    exchange: _broker.Exchange,
+                    type: ExchangeType.Direct,
+                    durable: true,
+                    autoDelete: false,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+            }
+
+            await _consumeChannel.QueueDeclareAsync(
+                queue: _broker.JobsQueue,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: stoppingToken);
+
+            if (!string.IsNullOrWhiteSpace(_broker.Exchange))
+            {
+                await _consumeChannel.QueueBindAsync(
+                    queue: _broker.JobsQueue,
+                    exchange: _broker.Exchange,
+                    routingKey: _broker.JobsQueue,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+            }
+
+            var consumer = new AsyncEventingBasicConsumer(_consumeChannel);
+            consumer.ReceivedAsync += Consumer_ReceivedAsync;
+
+            await _consumeChannel.BasicConsumeAsync(
+                queue: _broker.JobsQueue,
+                autoAck: false,
+                consumer: consumer,
+                cancellationToken: stoppingToken);
+
+            _logger.LogInformation(
+                "PrintSvc ready. Waiting for messages on queue '{Queue}' (prefetch={Prefetch}).",
+                _broker.JobsQueue,
+                _broker.PrefetchCount);
+
+            await Task.Delay(Timeout.Infinite, stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("Shutdown requested. Draining active print job before closing broker connection.");
+        }
         finally
         {
-            if (_connection != null) _connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
-            if (_channel != null) await _channel.CloseAsync();
-            if (_connection != null) await _connection.CloseAsync();
+            // Wait for any in-flight delivery callback to finish ACK/NACK cleanly
+            await _inFlightLock.WaitAsync(CancellationToken.None);
+            _inFlightLock.Release();
+
+            if (_connection != null)
+            {
+                _connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
+                _connection.RecoverySucceededAsync -= OnRecoverySucceededAsync;
+                _connection.ConnectionRecoveryErrorAsync -= OnConnectionRecoveryErrorAsync;
+            }
+
+            if (_consumeChannel != null)
+            {
+                await _consumeChannel.CloseAsync(CancellationToken.None);
+                await _consumeChannel.DisposeAsync();
+            }
+
+            if (_publishChannel != null)
+            {
+                await _publishChannel.CloseAsync(CancellationToken.None);
+                await _publishChannel.DisposeAsync();
+            }
+
+            if (_connection != null)
+            {
+                await _connection.CloseAsync(CancellationToken.None);
+                await _connection.DisposeAsync();
+            }
         }
     }
 
@@ -131,13 +219,13 @@ public class Worker : BackgroundService
             try
             {
                 IConnection connection = await factory.CreateConnectionAsync(ct);
-                _logger.LogInformation("Connected to broker.");
+                _logger.LogInformation("Connected to RabbitMQ broker at {Host}:{Port}.", _broker.Host, _broker.Port);
                 return connection;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 attempt++;
-                int delay = ExponentialDelayMs(attempt);
+                int delay = ExponentialDelayWithJitterMs(attempt);
                 _logger.LogError(ex, "Failed to connect to broker (attempt {Attempt}). Retrying in {Delay}ms.", attempt, delay);
                 await Task.Delay(delay, ct);
             }
@@ -153,154 +241,321 @@ public class Worker : BackgroundService
             try
             {
                 await _downloader.PingAsync(ct);
-                _logger.LogInformation("Storage is available.");
+                _logger.LogInformation("S3 storage bucket '{Bucket}' is available at {Endpoint}.",
+                    _storage.Bucket, _storage.Endpoint);
                 return;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 attempt++;
-                int delay = ExponentialDelayMs(attempt);
+                int delay = ExponentialDelayWithJitterMs(attempt);
                 _logger.LogError(ex, "Failed to reach storage (attempt {Attempt}). Retrying in {Delay}ms.", attempt, delay);
                 await Task.Delay(delay, ct);
             }
         }
     }
 
-    private static int ExponentialDelayMs(int attempt) =>
-        (int)Math.Min(1000 * Math.Pow(2, attempt - 1), 30_000);
+    private static int ExponentialDelayWithJitterMs(int attempt)
+    {
+        int baseMs = (int)Math.Min(1000 * Math.Pow(2, attempt - 1), 30_000);
+        int jitter = Random.Shared.Next(0, 500);
+        return baseMs + jitter;
+    }
 
     private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs args)
     {
         if (args.Initiator != ShutdownInitiator.Application)
-            _logger.LogWarning("Broker connection lost: {Reason}. Automatic recovery in progress.", args.ReplyText);
+        {
+            _logger.LogWarning("Broker connection lost ({ReplyCode} {ReplyText}). Automatic recovery in progress.",
+                args.ReplyCode, args.ReplyText);
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task OnRecoverySucceededAsync(object sender, AsyncEventArgs args)
+    {
+        _logger.LogInformation("Broker connection recovered successfully.");
+        return Task.CompletedTask;
+    }
+
+    private Task OnConnectionRecoveryErrorAsync(object sender, ConnectionRecoveryErrorEventArgs args)
+    {
+        _logger.LogError(args.Exception, "Broker connection recovery attempt failed.");
         return Task.CompletedTask;
     }
 
     private async Task Consumer_ReceivedAsync(object sender, BasicDeliverEventArgs @event)
     {
-        var body = @event.Body.ToArray();
-        var message = Encoding.UTF8.GetString(body);
+        var consumeChannel = _consumeChannel;
+        var publishChannel = _publishChannel ?? consumeChannel;
 
-        _logger.LogDebug("Raw Message : {Message}", message);
-
-        var channel = _channel;
-
-        if (channel == null)
+        if (consumeChannel == null || publishChannel == null)
         {
-            _logger.LogError("Dropping message {DeliveryTag}: channel unavailable during shutdown.", @event.DeliveryTag);
+            _logger.LogError("Dropping message {DeliveryTag}: channels unavailable during shutdown.", @event.DeliveryTag);
             return;
         }
 
-        Job? job = DeserializeJob(message, _logger);
-
-        if (job == null)
-        {
-            _logger.LogError("Rejecting message {DeliveryTag}: failed to deserialize job.", @event.DeliveryTag);
-            await channel.BasicRejectAsync(deliveryTag: @event.DeliveryTag, requeue: false);
-            return;
-        }
-
-        var photos = job.Photos;
-        var photoCount = photos.Count;
-        if (job.StartFromIndex < 0 || job.StartFromIndex > photoCount)
-        {
-            _logger.LogError(
-                "Rejecting message {DeliveryTag}: StartFromIndex {StartFromIndex} is out of bounds for Photos count {PhotoCount}.",
-                @event.DeliveryTag,
-                job.StartFromIndex,
-                photoCount);
-            await channel.BasicRejectAsync(deliveryTag: @event.DeliveryTag, requeue: false);
-            return;
-        }
-
-        await channel.BasicAckAsync(deliveryTag: @event.DeliveryTag, multiple: false);
-        await ProcessPhotosAsync(job, channel, _stoppingToken);
+        string? correlationId = @event.BasicProperties?.CorrelationId;
+        await HandleDeliveryAsync(consumeChannel, publishChannel, @event.DeliveryTag, @event.Body, correlationId, _stoppingToken);
     }
 
-    internal async Task ProcessPhotosAsync(Job job, IChannel channel, CancellationToken ct = default)
+    internal async Task HandleDeliveryAsync(
+        IChannel consumeChannel,
+        IChannel publishChannel,
+        ulong deliveryTag,
+        ReadOnlyMemory<byte> body,
+        string? correlationId,
+        CancellationToken ct)
     {
-        int printed = job.StartFromIndex;
-        bool hasError = false;
+        string effectiveCorrelationId = string.IsNullOrWhiteSpace(correlationId)
+            ? Guid.NewGuid().ToString("N")
+            : correlationId;
 
-        foreach (JobPhoto photo in job.Photos.Skip(job.StartFromIndex))
+        using IDisposable? scope = _logger.BeginScope(new Dictionary<string, object?>
         {
-            DownloadResult downloadResult = await _downloader.DownloadAsync(job, photo, ct: ct);
-            if (!downloadResult.Success)
+            ["service_name"] = "print-svc",
+            ["correlation_id"] = effectiveCorrelationId,
+            ["delivery_tag"] = deliveryTag
+        });
+
+        await _inFlightLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            string message = Encoding.UTF8.GetString(body.Span);
+            _logger.LogDebug("Received broker message ({Bytes} bytes).", body.Length);
+
+            Job? job = DeserializeJob(message, _logger);
+            if (job == null)
             {
-                hasError = true;
-                await _publisher.PublishAsync(channel, new Result
-                {
-                    JobId = job.JobId,
-                    Status = "error",
-                    Printed = printed,
-                    Total = job.Photos.Count,
-                    Error = downloadResult.Error
-                });
-                continue;
+                _logger.LogError("Rejecting message {DeliveryTag}: failed to deserialize job.", deliveryTag);
+                await consumeChannel.BasicRejectAsync(deliveryTag: deliveryTag, requeue: false, cancellationToken: CancellationToken.None);
+                return;
             }
 
-            string tempPath = Path.Combine(_storage.GetResolvedTempDirectory(), Path.GetFileName(photo.PhotoStorageKey));
+            string? validationError = ValidateJob(job);
+            if (validationError != null)
+            {
+                _logger.LogError("Rejecting message {DeliveryTag} for job {JobId}: {Reason}",
+                    deliveryTag, job.JobId, validationError);
+
+                if (job.JobId != Guid.Empty)
+                {
+                    try
+                    {
+                        await _publisher.PublishAsync(
+                            publishChannel,
+                            CreateErrorResult(job.JobId, 0, job.Photos?.Count ?? 0, validationError),
+                            CancellationToken.None,
+                            effectiveCorrelationId);
+                    }
+                    catch (Exception pubEx)
+                    {
+                        _logger.LogError(pubEx, "Failed to publish validation error for job {JobId}.", job.JobId);
+                    }
+                }
+
+                await consumeChannel.BasicRejectAsync(deliveryTag: deliveryTag, requeue: false, cancellationToken: CancellationToken.None);
+                return;
+            }
+
             try
             {
-                await SendDownloadedPhotoToPrinterAsync(photo, ct);
-                printed++;
-
-                await _publisher.PublishAsync(channel, new Result
-                {
-                    JobId = job.JobId,
-                    Status = "printing",
-                    Printed = printed,
-                    Total = job.Photos.Count
-                });
+                await ProcessPhotosAsync(job, publishChannel, ct, effectiveCorrelationId);
+                await consumeChannel.BasicAckAsync(deliveryTag: deliveryTag, multiple: false, cancellationToken: CancellationToken.None);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _logger.LogWarning("Job {JobId} interrupted by shutdown; requeuing message {DeliveryTag}.",
+                    job.JobId, deliveryTag);
+                await consumeChannel.BasicNackAsync(
+                    deliveryTag: deliveryTag,
+                    multiple: false,
+                    requeue: true,
+                    cancellationToken: CancellationToken.None);
             }
             catch (Exception ex)
             {
-                hasError = true;
-                _logger.LogError(ex, "Failed to print photo {Key}.", photo.PhotoStorageKey);
-                await _publisher.PublishAsync(channel, CreateErrorResult(job.JobId, printed, job.Photos.Count, ex.Message));
+                _logger.LogError(ex, "Unhandled error processing job {JobId}; requeuing message {DeliveryTag}.",
+                    job.JobId, deliveryTag);
+                await consumeChannel.BasicNackAsync(
+                    deliveryTag: deliveryTag,
+                    multiple: false,
+                    requeue: true,
+                    cancellationToken: CancellationToken.None);
+            }
+        }
+        finally
+        {
+            _inFlightLock.Release();
+        }
+    }
+
+    internal static string? ValidateJob(Job job)
+    {
+        if (job.Photos is null || job.Photos.Count == 0)
+        {
+            return "Job contains no photos.";
+        }
+
+        if (job.StartFromIndex < 0 || job.StartFromIndex > job.Photos.Count)
+        {
+            return $"StartFromIndex {job.StartFromIndex} is out of bounds for Photos count {job.Photos.Count}.";
+        }
+
+        for (int i = 0; i < job.Photos.Count; i++)
+        {
+            JobPhoto photo = job.Photos[i];
+            if (photo is null || string.IsNullOrWhiteSpace(photo.PhotoStorageKey))
+            {
+                return $"Photo at index {i} has an empty PhotoStorageKey.";
+            }
+
+            if (photo.Copies < 1 || photo.Copies > short.MaxValue)
+            {
+                return $"Photo '{photo.PhotoStorageKey}' has invalid copy count {photo.Copies} (allowed: 1..{short.MaxValue}).";
+            }
+        }
+
+        return null;
+    }
+
+    internal async Task ProcessPhotosAsync(
+        Job job,
+        IChannel publishChannel,
+        CancellationToken ct = default,
+        string? correlationId = null)
+    {
+        using IDisposable? jobScope = _logger.BeginScope(new Dictionary<string, object?>
+        {
+            ["job_id"] = job.JobId
+        });
+
+        int printed = job.StartFromIndex;
+        int total = job.Photos.Count;
+
+        // Immediately transition job to "printing" so StuckJobsWatchdog monitors even the first photo
+        if (job.StartFromIndex < total)
+        {
+            await _publisher.PublishAsync(
+                publishChannel,
+                new Result
+                {
+                    JobId = job.JobId,
+                    Status = PrintStatus.Printing,
+                    Printed = printed,
+                    Total = total
+                },
+                ct,
+                correlationId);
+        }
+
+        foreach (JobPhoto photo in job.Photos.Skip(job.StartFromIndex))
+        {
+            ct.ThrowIfCancellationRequested();
+
+            string? tempPath = null;
+            try
+            {
+                DownloadResult downloadResult = await _downloader.DownloadAsync(job, photo, ct: ct);
+                if (!downloadResult.Success)
+                {
+                    _logger.LogError("Stopping job {JobId}: download failed for {Key}: {Error}",
+                        job.JobId, photo.PhotoStorageKey, downloadResult.Error);
+
+                    await _publisher.PublishAsync(
+                        publishChannel,
+                        CreateErrorResult(job.JobId, printed, total, downloadResult.Error ?? "Download failed."),
+                        CancellationToken.None,
+                        correlationId);
+                    return;
+                }
+
+                tempPath = downloadResult.FilePath ?? _storage.ResolveSafeTempFilePath(job.JobId, photo.PhotoStorageKey);
+
+                await SendDownloadedPhotoToPrinterAsync(job.JobId, photo, tempPath, ct);
+                printed++;
+
+                await _publisher.PublishAsync(
+                    publishChannel,
+                    new Result
+                    {
+                        JobId = job.JobId,
+                        Status = PrintStatus.Printing,
+                        Printed = printed,
+                        Total = total
+                    },
+                    CancellationToken.None,
+                    correlationId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Stopping job {JobId}: failed to print photo {Key}.",
+                    job.JobId, photo.PhotoStorageKey);
+
+                await _publisher.PublishAsync(
+                    publishChannel,
+                    CreateErrorResult(job.JobId, printed, total, ex.Message),
+                    CancellationToken.None,
+                    correlationId);
+                return;
             }
             finally
             {
-                if (File.Exists(tempPath))
+                if (!string.IsNullOrEmpty(tempPath) && File.Exists(tempPath))
                 {
-                    File.Delete(tempPath);
-                    _logger.LogDebug("Deleted temp photo {Path}.", tempPath);
+                    try
+                    {
+                        File.Delete(tempPath);
+                        _logger.LogDebug("Deleted temp photo {Path} for job {JobId}.", tempPath, job.JobId);
+                    }
+                    catch (Exception delEx)
+                    {
+                        _logger.LogWarning(delEx, "Failed to delete temp photo {Path} for job {JobId}.", tempPath, job.JobId);
+                    }
                 }
             }
         }
 
-        if (!hasError)
-        {
-            await _publisher.PublishAsync(channel, new Result
+        await _publisher.PublishAsync(
+            publishChannel,
+            new Result
             {
                 JobId = job.JobId,
-                Status = "done",
+                Status = PrintStatus.Done,
                 Printed = printed,
-                Total = job.Photos.Count
-            });
-        }
+                Total = total
+            },
+            CancellationToken.None,
+            correlationId);
+
+        _logger.LogInformation("Job {JobId} completed ({Printed}/{Total} photos printed).", job.JobId, printed, total);
     }
 
-    internal static Result CreateErrorResult(Guid jobId, int printed, int total, string error)
-    {
-        return new Result
+    internal static Result CreateErrorResult(Guid jobId, int printed, int total, string error) =>
+        new()
         {
             JobId = jobId,
-            Status = "error",
+            Status = PrintStatus.Error,
             Printed = printed,
             Total = total,
             Error = error
         };
-    }
 
-    private async Task SendDownloadedPhotoToPrinterAsync(JobPhoto photo, CancellationToken ct)
+    private async Task SendDownloadedPhotoToPrinterAsync(Guid jobId, JobPhoto photo, string downloadedPhotoPath, CancellationToken ct)
     {
-        string fileName = Path.GetFileName(photo.PhotoStorageKey);
-        string downloadedPhotoPath = Path.Combine(_storage.GetResolvedTempDirectory(), fileName);
+        _logger.LogInformation(
+            "Sending photo {Key} (copies={Copies}) for job {JobId} to printer '{Printer}'.",
+            photo.PhotoStorageKey,
+            photo.Copies,
+            jobId,
+            string.IsNullOrWhiteSpace(_printing.PrinterName) ? "(default)" : _printing.PrinterName);
 
-        _logger.LogInformation("Sending photo {FileName} to printer.", fileName);
-
-        string documentName = new FileInfo(downloadedPhotoPath).Print(
+        string documentName = _printDispatcher.Print(
+            new FileInfo(downloadedPhotoPath),
             _printing.PrinterName,
             photo.Copies,
             _printing.PaperWidthInches,
