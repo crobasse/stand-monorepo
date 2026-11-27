@@ -22,23 +22,42 @@ public sealed partial class RabbitMqConnectionManager : IRabbitMqConnectionManag
         _logger = logger;
     }
 
+    public bool IsConnected => Volatile.Read(ref _connection) is { IsOpen: true };
+
     public async Task<IConnection> GetConnectionAsync(CancellationToken ct = default)
     {
-        if (_connection is { IsOpen: true })
+        var current = Volatile.Read(ref _connection);
+        if (current is { IsOpen: true })
         {
-            return _connection;
+            return current;
         }
 
         await _semaphore.WaitAsync(ct);
         try
         {
-            if (_connection is { IsOpen: true })
+            current = Volatile.Read(ref _connection);
+            if (current is { IsOpen: true })
             {
-                return _connection;
+                return current;
             }
 
-            _connection = await ConnectWithRetryAsync(ct);
-            return _connection;
+            // Dispose stale closed connection before creating a replacement to prevent background recovery leaks
+            if (current is not null)
+            {
+                try
+                {
+                    await current.DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    LogDisposePreviousFailed(_logger, ex);
+                }
+                Volatile.Write(ref _connection, null);
+            }
+
+            var fresh = await ConnectWithRetryAsync(ct);
+            Volatile.Write(ref _connection, fresh);
+            return fresh;
         }
         finally
         {
@@ -58,43 +77,44 @@ public sealed partial class RabbitMqConnectionManager : IRabbitMqConnectionManag
             {
                 LogConnecting(_logger, attempt);
                 var connection = await _connectionFactory.CreateConnectionAsync(ct);
-                
-                connection.ConnectionShutdownAsync += async (sender, args) =>
+
+                connection.ConnectionShutdownAsync += (_, args) =>
                 {
                     if (args.Initiator != ShutdownInitiator.Application)
                     {
                         LogConnectionLost(_logger, args.ReplyText);
                     }
-                    await Task.CompletedTask;
+                    return Task.CompletedTask;
                 };
 
-                // In RabbitMQ.Client 7, these events are also async
-                connection.RecoverySucceededAsync += async (sender, args) =>
+                connection.RecoverySucceededAsync += (_, _) =>
                 {
                     LogConnectionRecovered(_logger);
-                    await Task.CompletedTask;
+                    return Task.CompletedTask;
                 };
-                
-                connection.ConnectionRecoveryErrorAsync += async (sender, args) =>
+
+                connection.ConnectionRecoveryErrorAsync += (_, args) =>
                 {
                     LogRecoveryAttemptFailed(_logger, args.Exception);
-                    await Task.CompletedTask;
+                    return Task.CompletedTask;
                 };
 
                 LogConnectionSuccess(_logger, attempt);
                 return connection;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                LogConnectionAttemptFailed(_logger, ex, attempt, delay.TotalSeconds);
-                
-                await Task.Delay(delay, ct);
-                
-                var nextDelaySeconds = delay.TotalSeconds * 2;
-                if (nextDelaySeconds > maxDelaySeconds)
-                {
-                    nextDelaySeconds = maxDelaySeconds;
-                }
+                int jitterMs = Random.Shared.Next(0, 500);
+                TimeSpan wait = delay + TimeSpan.FromMilliseconds(jitterMs);
+                LogConnectionAttemptFailed(_logger, ex, attempt, wait.TotalSeconds);
+
+                await Task.Delay(wait, ct);
+
+                double nextDelaySeconds = Math.Min(delay.TotalSeconds * 2, maxDelaySeconds);
                 delay = TimeSpan.FromSeconds(nextDelaySeconds);
                 attempt++;
             }
@@ -106,7 +126,7 @@ public sealed partial class RabbitMqConnectionManager : IRabbitMqConnectionManag
     public void Dispose()
     {
         if (_disposed) return;
-        _connection?.Dispose();
+        Volatile.Read(ref _connection)?.Dispose();
         _semaphore.Dispose();
         _disposed = true;
     }
@@ -117,7 +137,7 @@ public sealed partial class RabbitMqConnectionManager : IRabbitMqConnectionManag
     [LoggerMessage(Level = LogLevel.Information, Message = "Successfully connected to RabbitMQ after {Attempt} attempt(s).")]
     private static partial void LogConnectionSuccess(ILogger logger, int attempt);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ connection attempt {Attempt} failed. Retrying in {Delay}s...")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ connection attempt {Attempt} failed. Retrying in {Delay:0.##}s...")]
     private static partial void LogConnectionAttemptFailed(ILogger logger, Exception ex, int attempt, double delay);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ connection lost. Reason: {Reason}. Automatic recovery in progress...")]
@@ -128,4 +148,7 @@ public sealed partial class RabbitMqConnectionManager : IRabbitMqConnectionManag
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ automatic recovery attempt failed.")]
     private static partial void LogRecoveryAttemptFailed(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to dispose previous closed RabbitMQ connection.")]
+    private static partial void LogDisposePreviousFailed(ILogger logger, Exception ex);
 }

@@ -11,6 +11,8 @@ public class MinioOptions
 
     public string? PublicEndpoint { get; set; }
 
+    public bool? PublicUseSSL { get; set; }
+
     public string Region { get; set; } = "us-east-1";
 
     [Required]
@@ -19,8 +21,14 @@ public class MinioOptions
     [Required]
     public string SecretKey { get; set; } = string.Empty;
 
-    public bool UseSSL { get; set; } = false;
+    public bool UseSSL { get; set; }
 
     [Required]
-    public string Bucket { get; set; } = string.Empty;
+    public string Bucket { get; set; } = "photostand";
+
+    [Range(5, 300)]
+    public int RequestTimeoutSeconds { get; set; } = 15;
+
+    [Range(60, 86400)]
+    public int PresignedUrlExpirySeconds { get; set; } = 3600;
 }

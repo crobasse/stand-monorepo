@@ -14,8 +14,10 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
     private readonly ILogger<RabbitMqInitializer> _logger;
 
     public const string ExchangeName = "photostand";
+    public const string DeadLetterExchangeName = "photostand.dlx";
     public const string PrintJobsQueue = "print.jobs";
     public const string PrintStatusQueue = "print.status";
+    public const string PrintStatusDlqQueue = "print.status.dlq";
 
     public RabbitMqInitializer(
         IRabbitMqConnectionManager connectionManager,
@@ -27,12 +29,11 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        _logger.LogInformation("Initializing RabbitMQ infrastructure (exchange, queues, bindings)...");
-        
+        _logger.LogInformation("Initializing RabbitMQ infrastructure (exchanges, queues, DLQ, bindings)...");
+
         var connection = await _connectionManager.GetConnectionAsync(ct);
         using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
 
-        // Declare Exchanges
         await channel.ExchangeDeclareAsync(
             exchange: ExchangeName,
             type: ExchangeType.Direct,
@@ -40,7 +41,13 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
             autoDelete: false,
             cancellationToken: ct);
 
-        // Declare Queues
+        await channel.ExchangeDeclareAsync(
+            exchange: DeadLetterExchangeName,
+            type: ExchangeType.Direct,
+            durable: true,
+            autoDelete: false,
+            cancellationToken: ct);
+
         await channel.QueueDeclareAsync(
             queue: PrintJobsQueue,
             durable: true,
@@ -55,7 +62,13 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
             autoDelete: false,
             cancellationToken: ct);
 
-        // Bind Queues
+        await channel.QueueDeclareAsync(
+            queue: PrintStatusDlqQueue,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            cancellationToken: ct);
+
         await channel.QueueBindAsync(
             queue: PrintJobsQueue,
             exchange: ExchangeName,
@@ -66,6 +79,12 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
             queue: PrintStatusQueue,
             exchange: ExchangeName,
             routingKey: PrintStatusQueue,
+            cancellationToken: ct);
+
+        await channel.QueueBindAsync(
+            queue: PrintStatusDlqQueue,
+            exchange: DeadLetterExchangeName,
+            routingKey: PrintStatusDlqQueue,
             cancellationToken: ct);
 
         _logger.LogInformation("RabbitMQ infrastructure initialized successfully.");
