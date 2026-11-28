@@ -13,19 +13,24 @@ export interface PhotosResponse {
   total: number;
 }
 
-export async function fetchPhotos(offset: number): Promise<PhotosResponse> {
-  return fetchPhotosCompat(offset, BATCH_SIZE);
+export async function fetchPhotos(
+  offset: number,
+  signal?: AbortSignal,
+): Promise<PhotosResponse> {
+  return fetchPhotosCompat(offset, BATCH_SIZE, signal);
 }
 
 export function useInfinitePhotos() {
   return useInfiniteQuery({
     queryKey: ["photos"],
-    queryFn: ({ pageParam = 0 }) => fetchPhotos(pageParam as number),
+    queryFn: ({ pageParam = 0, signal }) =>
+      fetchPhotos(pageParam as number, signal),
     initialPageParam: 0 as number,
     getNextPageParam: (lastPage, allPages) => {
-      const loaded = allPages.flatMap((p) => p.photos).length;
+      const loaded = allPages.reduce((sum, p) => sum + p.photos.length, 0);
       return loaded < lastPage.total ? loaded : undefined;
     },
-    throwOnError: true,
+    staleTime: 25 * 60 * 1000,
+    refetchOnWindowFocus: false,
   });
 }
