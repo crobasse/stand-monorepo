@@ -5,18 +5,13 @@ import { useTicket } from "@/context/ticket/TicketProvider";
 export default function Parameters() {
   const { ticketNumber, setTicketNumber, maxTicketNumber, setMaxTicketNumber } =
     useTicket();
-  const [input, setInput] = useState(String(ticketNumber));
-  const [inputMax, setInputMax] = useState(String(maxTicketNumber));
+  const [draftInput, setDraftInput] = useState<string | null>(null);
+  const [draftInputMax, setDraftInputMax] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const savedTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    setInput(String(ticketNumber));
-  }, [ticketNumber]);
-
-  useEffect(() => {
-    setInputMax(String(maxTicketNumber));
-  }, [maxTicketNumber]);
+  const input = draftInput ?? String(ticketNumber);
+  const inputMax = draftInputMax ?? String(maxTicketNumber);
 
   useEffect(() => {
     return () => {
@@ -52,6 +47,8 @@ export default function Parameters() {
 
     setTicketNumber(parsed);
     setMaxTicketNumber(maxParsed);
+    setDraftInput(null);
+    setDraftInputMax(null);
     setSaved(true);
     toast.success("Paramètres enregistrés avec succès !");
 
@@ -92,7 +89,7 @@ export default function Parameters() {
             step={1}
             value={input}
             onChange={(e) => {
-              setInput(e.target.value);
+              setDraftInput(e.target.value);
               setSaved(false);
             }}
             className="w-full px-3 py-2 border border-input bg-background rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-ring shrink"
@@ -117,7 +114,7 @@ export default function Parameters() {
             step={1}
             value={inputMax}
             onChange={(e) => {
-              setInputMax(e.target.value);
+              setDraftInputMax(e.target.value);
               setSaved(false);
             }}
             className="w-full px-3 py-2 border border-input bg-background rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-ring shrink"
