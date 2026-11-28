@@ -1,11 +1,11 @@
-FROM node:22.14-alpine AS build
+FROM node:22.23-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS final
+FROM nginxinc/nginx-unprivileged:1.31-alpine AS final
 USER root
 RUN apk add --no-cache jq
 COPY --from=build /app/dist /usr/share/nginx/html
