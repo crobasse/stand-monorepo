@@ -11,7 +11,7 @@ COPY Stand.Contracts/src/ Stand.Contracts/src/
 COPY IngestSvc/src/ IngestSvc/src/
 RUN dotnet publish IngestSvc/src/IngestSvc/IngestSvc.csproj -c Release -o /app/publish --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 COPY --from=build /app/publish .
 EXPOSE 8081
