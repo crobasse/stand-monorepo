@@ -4,24 +4,49 @@ updates:
     directory: "/services"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      dotnet-dependencies:
+      dotnet-minor-patch:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Stay on .NET 8 LTS until an explicit TargetFramework migration
+      - dependency-name: "Microsoft.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Npgsql*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "System.*"
+        update-types: ["version-update:semver-major"]
+      # ImageSharp 3.2+ requires a build-time sixlabors.lic license file
+      - dependency-name: "SixLabors.ImageSharp"
+        versions: [">= 3.2.0"]
 
   - package-ecosystem: "npm"
     directory: "/frontend"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      frontend-dependencies:
+      # Group safe minor/patch updates separately from breaking major bumps
+      frontend-minor-patch:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directories:
@@ -31,3 +56,19 @@ updates:
       - "/services/PrintSvc"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      docker-base-images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Keep .NET 8 LTS and Node 22 LTS Docker base images aligned with SDK/CI targets
+      - dependency-name: "dotnet/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mcr.microsoft.com/dotnet/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
