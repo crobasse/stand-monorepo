@@ -22,6 +22,10 @@ dist/
 .vite/
 *.tsbuildinfo
 
+# Python
+__pycache__/
+*.py[cod]
+
 # Runtime volumes, captures, temporary files
 infra/volumes/capture/*
 !infra/volumes/capture/.gitkeep

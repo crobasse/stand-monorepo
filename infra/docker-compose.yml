@@ -462,6 +462,45 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
+  # Optional camera simulator for dev / end-to-end ingestion tests (never enabled by default).
+  # Example:
+  #   docker compose --profile mock-camera run --rm mock-camera --count 3 --interval 2 --verify
+  mock-camera:
+    profiles: [mock-camera]
+    build: ./mock-camera
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      STAND_ID: "${STAND_ID:-stand-a}"
+      MOCK_CAPTURE_DIR: /data
+      MOCK_CAMERA_COUNT: "${MOCK_CAMERA_COUNT:-5}"
+      MOCK_CAMERA_INTERVAL: "${MOCK_CAMERA_INTERVAL:-3}"
+      MOCK_CAMERA_ORIENTATION: "${MOCK_CAMERA_ORIENTATION:-auto}"
+      MOCK_CAMERA_VERIFY: "${MOCK_CAMERA_VERIFY:-true}"
+      MOCK_CAMERA_API_URL: "http://caddy:8080/api"
+    volumes:
+      - ./volumes/capture/${STAND_ID:-stand-a}:/data
+    networks:
+      - edge_net
+    depends_on:
+      ingest-svc:
+        condition: service_healthy
+        required: false
+      caddy:
+        condition: service_healthy
+        required: false
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    logging: *default-logging
+    restart: "no"
+
 networks:
   edge_net:
     driver: bridge
