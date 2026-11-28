@@ -16,7 +16,6 @@ public class PhotoNamerTests
 
         var key = namer.Generate();
 
-        // Expected: "mystand-{uuid}.jpg"
         Assert.Matches(@"^mystand-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jpg$", key);
     }
 
@@ -64,5 +63,14 @@ public class PhotoNamerTests
         var key = namer.Generate();
 
         Assert.StartsWith("stand99-", key);
+    }
+
+    [Theory]
+    [InlineData("../evil/stand", "evil-stand")]
+    [InlineData("stand 1 / main", "stand-1-main")]
+    [InlineData("   ", "stand")]
+    public void SanitizeStandId_RemovesPathTraversalAndUnsafeChars(string raw, string expected)
+    {
+        Assert.Equal(expected, PhotoNamer.SanitizeStandId(raw));
     }
 }

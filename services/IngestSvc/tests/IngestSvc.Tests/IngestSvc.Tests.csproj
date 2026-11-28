@@ -26,5 +26,5 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\IngestSvc\IngestSvc.csproj" />
   </ItemGroup>
-  
+
 </Project>
