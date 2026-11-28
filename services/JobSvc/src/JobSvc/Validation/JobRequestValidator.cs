@@ -1,4 +1,5 @@
 using JobSvc.Models;
+using Stand.Contracts;
 
 namespace JobSvc.Validation;
 
@@ -6,7 +7,7 @@ public static class JobRequestValidator
 {
     public const int MaxPhotosPerJob = 200;
     public const int MaxCopiesPerPhoto = 100;
-    public const string RequiredPhotoPrefix = "full/";
+    public const string RequiredPhotoPrefix = StorageConstants.FullPrefixWithSlash;
 
     public static string? ValidateCreateJob(CreateJobRequest? request)
     {
@@ -62,11 +63,6 @@ public static class JobRequestValidator
         return null;
     }
 
-    public static string? ToThumbnailKey(string fullPhotoKey)
-    {
-        if (fullPhotoKey.StartsWith(RequiredPhotoPrefix, StringComparison.Ordinal))
-            return "low/" + fullPhotoKey[RequiredPhotoPrefix.Length..];
-
-        return null;
-    }
+    public static string? ToThumbnailKey(string fullPhotoKey) =>
+        StorageConstants.ToThumbnailKey(fullPhotoKey);
 }

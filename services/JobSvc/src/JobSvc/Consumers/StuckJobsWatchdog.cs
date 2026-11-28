@@ -2,6 +2,7 @@ using JobSvc.Data;
 using JobSvc.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Stand.Contracts;
 
 namespace JobSvc.Consumers;
 

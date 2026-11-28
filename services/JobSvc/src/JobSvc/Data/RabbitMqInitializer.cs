@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace JobSvc.Data;
 
@@ -13,11 +14,11 @@ public sealed partial class RabbitMqInitializer : IRabbitMqInitializer
     private readonly IRabbitMqConnectionManager _connectionManager;
     private readonly ILogger<RabbitMqInitializer> _logger;
 
-    public const string ExchangeName = "photostand";
-    public const string DeadLetterExchangeName = "photostand.dlx";
-    public const string PrintJobsQueue = "print.jobs";
-    public const string PrintStatusQueue = "print.status";
-    public const string PrintStatusDlqQueue = "print.status.dlq";
+    public const string ExchangeName = MessagingConstants.ExchangeName;
+    public const string DeadLetterExchangeName = MessagingConstants.DeadLetterExchangeName;
+    public const string PrintJobsQueue = MessagingConstants.PrintJobsQueue;
+    public const string PrintStatusQueue = MessagingConstants.PrintStatusQueue;
+    public const string PrintStatusDlqQueue = MessagingConstants.PrintStatusDeadLetterQueue;
 
     public RabbitMqInitializer(
         IRabbitMqConnectionManager connectionManager,

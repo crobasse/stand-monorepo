@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace JobSvc.Tests.Consumers;
 

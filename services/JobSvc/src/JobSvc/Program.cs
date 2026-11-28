@@ -14,6 +14,7 @@ using Minio;
 using Minio.ApiEndpoints;
 using Minio.DataModel.Args;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -309,7 +310,7 @@ app.MapPost("/jobs", async (
         var message = new PrintJobMessage(
             job.Id,
             validRequest.Photos.Select(p => new PrintJobPhoto(p.PhotoStorageKey, p.Copies)).ToList(),
-            StartFromIndex: 0);
+            startFromIndex: 0);
 
         await publisher.PublishAsync(message, httpContext.TraceIdentifier, ct);
         logger.LogInformation("Job {JobId} created and published to RabbitMQ.", job.Id);
@@ -490,7 +491,7 @@ app.MapGet("/photos", async (
     {
         var listArgs = new ListObjectsArgs()
             .WithBucket(opts.Bucket)
-            .WithPrefix("low/")
+            .WithPrefix(StorageConstants.LowPrefixWithSlash)
             .WithRecursive(true);
 
         var allItems = new List<(string Key, DateTime? LastModified)>();

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Stand.Contracts;
 
 namespace JobSvc.Data;
 
@@ -24,7 +25,7 @@ public class MinioOptions
     public bool UseSSL { get; set; }
 
     [Required]
-    public string Bucket { get; set; } = "photostand";
+    public string Bucket { get; set; } = StorageConstants.DefaultBucket;
 
     [Range(5, 300)]
     public int RequestTimeoutSeconds { get; set; } = 15;

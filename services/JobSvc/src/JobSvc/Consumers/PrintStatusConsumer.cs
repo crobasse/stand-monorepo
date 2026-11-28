@@ -4,6 +4,7 @@ using JobSvc.Models;
 using Microsoft.EntityFrameworkCore;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Stand.Contracts;
 
 namespace JobSvc.Consumers;
 
@@ -12,11 +13,6 @@ public sealed partial class PrintStatusConsumer : BackgroundService
     private readonly IRabbitMqConnectionManager _connectionManager;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<PrintStatusConsumer> _logger;
-
-    private static readonly JsonSerializerOptions DeserializeOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
 
     public PrintStatusConsumer(
         IRabbitMqConnectionManager connectionManager,
@@ -112,7 +108,7 @@ public sealed partial class PrintStatusConsumer : BackgroundService
             PrintStatusMessage? message;
             try
             {
-                message = JsonSerializer.Deserialize<PrintStatusMessage>(body.Span, DeserializeOptions);
+                message = JsonSerializer.Deserialize<PrintStatusMessage>(body.Span, ContractJsonOptions.Default);
             }
             catch (JsonException jsonEx)
             {

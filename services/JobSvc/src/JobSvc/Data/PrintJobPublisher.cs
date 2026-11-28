@@ -1,6 +1,6 @@
 using System.Text.Json;
-using JobSvc.Models;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace JobSvc.Data;
 
@@ -13,11 +13,6 @@ public sealed class PrintJobPublisher(IRabbitMqConnectionManager connectionManag
 {
     private static readonly TimeSpan PublishTimeout = TimeSpan.FromSeconds(5);
 
-    private static readonly JsonSerializerOptions SerializeOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
     public async Task PublishAsync(PrintJobMessage message, string? correlationId = null, CancellationToken ct = default)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -26,7 +21,7 @@ public sealed class PrintJobPublisher(IRabbitMqConnectionManager connectionManag
         var connection = await connectionManager.GetConnectionAsync(timeoutCts.Token);
         using var channel = await connection.CreateChannelAsync(cancellationToken: timeoutCts.Token);
 
-        var body = JsonSerializer.SerializeToUtf8Bytes(message, SerializeOptions);
+        var body = JsonSerializer.SerializeToUtf8Bytes(message, ContractJsonOptions.Default);
         var properties = new BasicProperties
         {
             Persistent = true,
@@ -35,8 +30,8 @@ public sealed class PrintJobPublisher(IRabbitMqConnectionManager connectionManag
         };
 
         await channel.BasicPublishAsync(
-            exchange: RabbitMqInitializer.ExchangeName,
-            routingKey: RabbitMqInitializer.PrintJobsQueue,
+            exchange: MessagingConstants.ExchangeName,
+            routingKey: MessagingConstants.PrintJobsRoutingKey,
             mandatory: false,
             basicProperties: properties,
             body: body,
