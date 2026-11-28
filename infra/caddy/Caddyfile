@@ -27,7 +27,7 @@
     @env_config path /env-config.js
     handle @env_config {
         header Cache-Control "no-store, no-cache, must-revalidate"
-        reverse_proxy frontend:80
+        reverse_proxy frontend:8080
     }
 
     # Backend API + SSE (strip /api prefix, disable buffering for real-time SSE)
@@ -50,6 +50,6 @@
 
     # Frontend SPA
     handle {
-        reverse_proxy frontend:80
+        reverse_proxy frontend:8080
     }
 }

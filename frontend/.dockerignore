@@ -1,2 +1,13 @@
+.git
+.github
+.env
+.env.*
+.vscode
 node_modules
 dist
+coverage
+*.md
+*.log
+*.local
+Dockerfile*
+.dockerignore

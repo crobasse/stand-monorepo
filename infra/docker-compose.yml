@@ -355,18 +355,25 @@ services:
   frontend:
     profiles: [primary]
     build: ../frontend
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
     environment:
       # Same-origin relative path proxied by Caddy -> eliminates CORS & hardcoded LAN IPs
       VITE_JOB_SERVICE_URL: "/api"
+      VITE_PHOTO_REFRESH_INTERVAL: "${PHOTO_REFRESH_INTERVAL:-10000}"
     networks:
       - edge_net
     depends_on:
       job-svc:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5

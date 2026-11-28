@@ -1,14 +1,19 @@
-FROM node:22-alpine AS build
+FROM node:22.14-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM nginx:alpine AS final
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS final
+USER root
+RUN apk add --no-cache jq
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY docker-entrypoint.sh /docker-entrypoint.sh
-RUN sed -i 's/\r//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh
-EXPOSE 80
+RUN sed -i 's/\r$//' /docker-entrypoint.sh && chmod 0555 /docker-entrypoint.sh
+USER 101
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1
 ENTRYPOINT ["/docker-entrypoint.sh"]

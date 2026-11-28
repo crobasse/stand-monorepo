@@ -1,65 +1,65 @@
-# frontend
+# Stand Frontend
 
-React + Vite + TypeScript kiosk interface for the Ephemere photo printing stand. Lets operators browse photos, build a print ticket, and monitor job status in real time.
+Interface kiosque React + Vite + TypeScript pour le stand photo Éphémère. Permet aux opérateurs de parcourir les photos ingérées, composer un ticket d'impression et suivre l'avancement des jobs en temps réel via SSE.
 
-## Role in the architecture
+## Rôle dans l'architecture
 
 ```mermaid
 flowchart LR
-    frontend["frontend\n(React + Vite)"]
-    jobsvc["job-svc\n(Minimal API)"]
-    minio["MinIO\nphotos/low/"]
+    browser["Navigateur / Tablette"]
+    caddy["Caddy (:80)"]
+    frontend["frontend\n(Nginx non-root :8080)"]
+    jobsvc["job-svc\n(Minimal API :8080)"]
+    minio["RustFS / MinIO\n(:9000)"]
 
-    frontend -->|GET /photos| jobsvc
-    frontend -->|POST /jobs| jobsvc
-    frontend -->|GET /jobs| jobsvc
-    frontend -->|"GET /jobs/{id}/stream SSE"| jobsvc
-    jobsvc -->|presigned URLs| minio
-    minio -->|images| frontend
+    browser --> caddy
+    caddy -->|"/"| frontend
+    caddy -->|"/api/*"| jobsvc
+    caddy -->|"/{bucket}/* (GET/HEAD)"| minio
+    jobsvc -->|"URLs pré-signées"| minio
 ```
 
-## Requirements
+## Prérequis
 
-- Node 20+ for local development
-- Docker for running via container
-- job-svc accessible on the network
+- Node.js 22+ pour le développement local
+- Docker (via `infra/docker-compose.yml` en production)
 
-## Configuration
+## Configuration runtime & développement
 
-Create a `.env.local` file at the root (not committed):
+### Développement local
 
-```
+Créez un fichier `.env.local` (non commité) dans `frontend/` :
+
+```env
 VITE_JOB_SERVICE_URL=http://localhost:8080
 VITE_PHOTO_REFRESH_INTERVAL=10000
 ```
 
-## Run with Docker
+### Conteneur Docker (injection runtime)
+
+Le conteneur exécute `nginxinc/nginx-unprivileged` (UID `101`, port `8080`, filesystem en lecture seule) et génère `/tmp/env-config.js` au démarrage via `jq` à partir des variables d'environnement :
+
+| Variable | Description | Valeur par défaut |
+| --- | --- | --- |
+| `VITE_JOB_SERVICE_URL` | Préfixe ou URL de base de `job-svc` (`/api` derrière Caddy) | `""` |
+| `VITE_PHOTO_REFRESH_INTERVAL` | Intervalle de polling des nouvelles photos (ms, ≥ 1000) | `10000` |
+
+Endpoints exposés par Nginx :
+- `GET /health` : probe de liveness (`200 ok`)
+- `GET /env-config.js` : configuration runtime (`Cache-Control: no-store`)
+- `GET /*` : SPA React (`try_files $uri $uri/ /index.html`)
+
+## Commandes utiles
 
 ```bash
-docker pull ghcr.io/association-ephemere/frontend:latest
+npm ci
+npm run dev         # Serveur de développement Vite
+npm run typecheck   # Vérification TypeScript stricte (tsc -b)
+npm run lint        # Vérification ESLint
+npm test            # Suite de tests unitaires & composants (Vitest)
+npm run build       # Build de production (tsc -b && vite build)
 ```
 
-```bash
-docker run \
-  -e VITE_JOB_SERVICE_URL=http://<job-svc-host>:8080 \
-  -e VITE_PHOTO_REFRESH_INTERVAL=10000 \
-  -p 3000:3000 \
-  ghcr.io/association-ephemere/frontend:latest
-```
+## Contribution
 
-## Run in development
-
-```bash
-npm install
-npm run dev
-```
-
-## Build
-
-```bash
-npm run build
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md)
+Voir [CONTRIBUTING.md](CONTRIBUTING.md).
