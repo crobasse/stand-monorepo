@@ -1,5 +1,5 @@
 # Build context: services/ (docker build -f IngestSvc/Dockerfile services/)
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 COPY Directory.Build.props Directory.Packages.props ./
