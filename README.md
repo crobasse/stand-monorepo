@@ -7,6 +7,7 @@ Monorepo regroupant les services applicatifs .NET 8, les contrats partagés, l'i
 ```text
 .
 ├── Stand.sln                              # Solution .NET 8 unifiée (contrats, services et tests)
+├── docs/                                  # Documentation complète (fonctionnalités, architecture, Linux, dev)
 ├── .github/
 │   ├── workflows/
 │   │   ├── ci-dotnet.yml                  # Build, tests + couverture & validation Docker (.NET)
@@ -24,6 +25,15 @@ Monorepo regroupant les services applicatifs .NET 8, les contrats partagés, l'i
 ├── frontend/                              # Kiosque React / Vite / TypeScript (Nginx non-root :8080)
 └── infra/                                 # Docker Compose, reverse-proxy Caddy, scripts et profils VM
 ```
+
+## Documentation
+
+Consulter le sommaire dans [`docs/README.md`](docs/README.md) :
+
+- [Tour des fonctionnalités](docs/features.md)
+- [Architecture technique & contrats](docs/architecture.md)
+- [Compatibilité Linux & déploiement (`print-vm`)](docs/linux-compatibility.md)
+- [Guide développeur, tests & CI/CD](docs/development.md)
 
 ## Démarrage rapide (Docker)
 
