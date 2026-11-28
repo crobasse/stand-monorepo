@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Stand.Contracts</RootNamespace>
+    <AssemblyName>Stand.Contracts</AssemblyName>
+  </PropertyGroup>
+
+</Project>
