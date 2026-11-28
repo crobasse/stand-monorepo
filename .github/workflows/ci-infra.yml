@@ -35,15 +35,19 @@ jobs:
         run: |
           shellcheck \
             infra/scripts/init-env.sh \
+            infra/scripts/mock-camera.sh \
             frontend/docker-entrypoint.sh \
             services/PrintSvc/scripts/export-win-dist.sh
+
+      - name: Run mock-camera unit tests
+        run: python3 -m unittest discover -s infra/mock-camera -v
 
       - name: Validate Docker Compose profiles
         env:
           S3_SECRET_KEY: ci-dummy-secret
           LAN_BIND_IP: "127.0.0.1"
         run: |
-          for profile in "primary" "primary,tools" "primary,print-vm" "secondary" "secondary,print-vm"; do
+          for profile in "primary" "primary,tools" "primary,print-vm" "primary,mock-camera" "secondary" "secondary,print-vm"; do
             echo "Validating profile: $profile"
             COMPOSE_PROFILES="$profile" docker compose --env-file /dev/null -f infra/docker-compose.yml config --quiet
           done

@@ -96,6 +96,35 @@ Déposer l'archive Windows du pilote dans `infra/print-vm/drivers/` puis vérifi
 
 ---
 
-## 5. Migration de données depuis l'ancien `stand-infra`
+## 5. Simuler un appareil photo (mock-camera)
+
+Pour tester la chaîne d'ingestion (`watch/` → `IngestSvc` → Watermark/Resize → S3 → `JobSvc` → Galerie) sans appareil photo branché :
+
+### Via le script CLI (local, sans dépendance lourde)
+
+```bash
+# Générer 3 photos (paysage/portrait) et vérifier leur ingestion bout-en-bout (processed/ + /api/photos + S3)
+./scripts/mock-camera.sh --count 3 --interval 2 --verify
+
+# Mode déclencheur manuel (Entrée = photo, c = fichier corrompu, q = quitter)
+./scripts/mock-camera.sh --interactive --verify
+
+# Tester EXIF AutoOrient (rotation 90°) ou le rejet d'un fichier corrompu vers failed/
+./scripts/mock-camera.sh --orientation exif-rotated --verify
+./scripts/mock-camera.sh --corrupt --verify
+
+# Rejouer de vraies photos depuis un dossier local
+./scripts/mock-camera.sh --from /chemin/vers/photos --count 5 --verify
+```
+
+### Via le profil Docker optionnel `mock-camera` (avec mires HD Pillow)
+
+```bash
+docker compose --profile mock-camera run --rm mock-camera --count 3 --interval 2 --verify
+```
+
+---
+
+## 6. Migration de données depuis l'ancien `stand-infra`
 
 L'ancienne base utilisait un bind-mount `./volumes/db` sous `postgres:16` (Debian). Cette infrastructure utilise un volume nommé `postgres_data` sous `postgres:16.16-alpine`. Pour conserver des données existantes, effectuer un export/import logique via `pg_dump` / `pg_restore` (ne pas copier le répertoire binaire `PGDATA` entre glibc et musl).

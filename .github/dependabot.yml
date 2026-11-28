@@ -57,6 +57,7 @@ updates:
   - package-ecosystem: "docker"
     directories:
       - "/frontend"
+      - "/infra/mock-camera"
       - "/services/JobSvc"
       - "/services/IngestSvc"
       - "/services/PrintSvc"

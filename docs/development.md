@@ -109,6 +109,21 @@ npm run build       # Build production Vite
 npm audit --omit=dev --audit-level=high
 ```
 
+### Simuler un appareil photo (test bout-en-bout de l'ingestion)
+
+Sans appareil photo branché, utilisez le simulateur [`infra/scripts/mock-camera.sh`](../infra/scripts/mock-camera.sh) (qui génère de vraies photos JPEG 1800×1200 / 1200×1800 ou rejoue un dossier `--from`) ou le profil Docker optionnel `mock-camera` :
+
+```bash
+# 3 prises de vue avec vérification automatique (watch/ -> processed/ -> /api/photos -> téléchargement S3)
+./infra/scripts/mock-camera.sh --count 3 --interval 2 --verify
+
+# Mode déclencheur manuel (Entrée = photo, c = fichier corrompu, q = quitter)
+./infra/scripts/mock-camera.sh --interactive --verify
+
+# Alternative 100 % Docker (mires HD avec texte via Pillow)
+docker compose -f infra/docker-compose.yml --profile mock-camera run --rm mock-camera --count 3 --verify
+```
+
 ### Validation Infra & Scripts
 ```bash
 shellcheck infra/scripts/init-env.sh frontend/docker-entrypoint.sh services/PrintSvc/scripts/export-win-dist.sh
