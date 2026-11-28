@@ -29,9 +29,9 @@ Create `appsettings.local.json` (gitignored, loaded before environment variables
   "Watermark": {
     "BottomLeftPath": "/watermarks/IONIS.png",
     "BottomRightPath": "/watermarks/Ephemere_Logo_Blanc.png",
-    "PaddingX": 300,
-    "PaddingY": 100,
-    "HeightPx": 300,
+    "ScaleRatio": 0.09,
+    "MarginRatioX": 0.02,
+    "MarginRatioY": 0.02,
     "FullJpegQuality": 92
   },
   "Storage": {

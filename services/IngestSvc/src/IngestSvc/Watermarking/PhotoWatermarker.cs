@@ -30,33 +30,36 @@ public sealed partial class PhotoWatermarker : IPhotoWatermarker, IDisposable
         EnsureCacheLoaded();
 
         using var image = Image.Load(input);
-        int padX = _options.PaddingX;
-        int padY = _options.PaddingY;
-
-        using var leftClone = _cachedLeft?.Clone();
-        using var rightClone = _cachedRight?.Clone();
 
         image.Mutate(ctx =>
         {
             ctx.AutoOrient();
             var oriented = ctx.GetCurrentSize();
 
+            double imgRef = Math.Sqrt((double)oriented.Width * oriented.Height);
+            bool relative = _options.ScaleRatio > 0;
+            int padX = relative ? (int)Math.Round(imgRef * _options.MarginRatioX) : _options.PaddingX;
+            int padY = relative ? (int)Math.Round(imgRef * _options.MarginRatioY) : _options.PaddingY;
+
             LogImageProcessing(_logger, oriented.Width, oriented.Height, padX, padY, _options.HeightPx);
 
-            if (leftClone is not null)
+            using var left = PrepareLogo(_cachedLeft, imgRef);
+            using var right = PrepareLogo(_cachedRight, imgRef);
+
+            if (left is not null)
             {
-                var point = new Point(padX, Math.Max(0, oriented.Height - leftClone.Height - padY));
-                LogWatermarkPlaced(_logger, "BL", leftClone.Width, leftClone.Height, point.X, point.Y);
-                ctx.DrawImage(leftClone, point, 1f);
+                var point = new Point(padX, Math.Max(0, oriented.Height - left.Height - padY));
+                LogWatermarkPlaced(_logger, "BL", left.Width, left.Height, point.X, point.Y);
+                ctx.DrawImage(left, point, 1f);
             }
 
-            if (rightClone is not null)
+            if (right is not null)
             {
                 var point = new Point(
-                    Math.Max(0, oriented.Width - rightClone.Width - padX),
-                    Math.Max(0, oriented.Height - rightClone.Height - padY));
-                LogWatermarkPlaced(_logger, "BR", rightClone.Width, rightClone.Height, point.X, point.Y);
-                ctx.DrawImage(rightClone, point, 1f);
+                    Math.Max(0, oriented.Width - right.Width - padX),
+                    Math.Max(0, oriented.Height - right.Height - padY));
+                LogWatermarkPlaced(_logger, "BR", right.Width, right.Height, point.X, point.Y);
+                ctx.DrawImage(right, point, 1f);
             }
         });
 
@@ -91,11 +94,33 @@ public sealed partial class PhotoWatermarker : IPhotoWatermarker, IDisposable
         }
     }
 
+    /// <summary>
+    /// Mode relatif (par défaut) : même formule que Association-Ephemere/watermarker
+    /// (scale = sqrt(L*H photo) * ScaleRatio / sqrt(L*H logo), ceil, BICUBIC).
+    /// Mode hérité (ScaleRatio = 0) : logo déjà redimensionné à HeightPx au chargement.
+    /// </summary>
+    private Image<Rgba32>? PrepareLogo(Image<Rgba32>? source, double imgRef)
+    {
+        if (source is null)
+            return null;
+
+        var clone = source.Clone();
+        if (_options.ScaleRatio <= 0)
+            return clone;
+
+        double wmRef = Math.Sqrt((double)source.Width * source.Height);
+        double scale = imgRef * _options.ScaleRatio / wmRef;
+        int w = Math.Max(1, (int)Math.Ceiling(source.Width * scale));
+        int h = Math.Max(1, (int)Math.Ceiling(source.Height * scale));
+        clone.Mutate(c => c.Resize(w, h, KnownResamplers.Bicubic));
+        return clone;
+    }
+
     private Image<Rgba32> LoadAndResize(string path)
     {
         var wm = Image.Load<Rgba32>(path);
 
-        if (_options.HeightPx <= 0 || wm.Height == _options.HeightPx)
+        if (_options.ScaleRatio > 0 || _options.HeightPx <= 0 || wm.Height == _options.HeightPx)
             return wm;
 
         double ratio = (double)_options.HeightPx / wm.Height;

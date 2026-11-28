@@ -77,6 +77,7 @@ public sealed class PhotoWatermarkerTests : IDisposable
             {
                 BottomLeftPath = blPath,
                 BottomRightPath = brPath,
+                ScaleRatio = 0,
                 PaddingX = 10,
                 PaddingY = 10,
                 HeightPx = 20,
@@ -108,6 +109,7 @@ public sealed class PhotoWatermarkerTests : IDisposable
             Options.Create(new WatermarkOptions
             {
                 BottomLeftPath = blPath,
+                ScaleRatio = 0,
                 PaddingX = 5,
                 PaddingY = 5,
                 HeightPx = 15,
@@ -128,5 +130,29 @@ public sealed class PhotoWatermarkerTests : IDisposable
         using var secondOutput = watermarker.Apply(secondInput);
         using var result = Image.Load<Rgb24>(secondOutput);
         Assert.True(result[15, 188].R > 200);
+    }
+
+    [Fact]
+    public void Apply_RelativeMode_ScalesLogoLikeWatermarkerSoftware()
+    {
+        // 100x100 logo, photo 1000x1000 : scale = (1000 * 0.09) / 100 -> logo ~90x90, marge = round(1000 * 0.02) = 20
+        string brPath = CreateWatermarkPng("rel.png", 100, 100, new Rgba32(0, 255, 0, 255));
+        using var input = CreateSolidJpeg(1000, 1000, new Rgb24(0, 0, 0));
+        using var watermarker = new PhotoWatermarker(
+            Options.Create(new WatermarkOptions { BottomRightPath = brPath, ScaleRatio = 0.09, MarginRatioX = 0.02, MarginRatioY = 0.02 }),
+            NullLogger<PhotoWatermarker>.Instance);
+
+        using Stream output = watermarker.Apply(input);
+        using var result = Image.Load<Rgb24>(output);
+
+        // Centre du logo : ~ (1000 - 20 - 45)
+        Rgb24 inside = result[935, 935];
+        Assert.True(inside.G > 200 && inside.R < 50, $"Logo attendu à (935,935), obtenu {inside}");
+        // Dans la marge : pas de logo
+        Rgb24 margin = result[990, 990];
+        Assert.True(margin.G < 50, $"La marge doit rester vide, obtenu {margin}");
+        // Hors du logo (trop à gauche de ~90 px + 20)
+        Rgb24 outside = result[880, 935];
+        Assert.True(outside.G < 50, $"Le logo ne doit pas dépasser ~90px, obtenu {outside}");
     }
 }
