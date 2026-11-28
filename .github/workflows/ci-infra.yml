@@ -36,6 +36,7 @@ jobs:
           shellcheck \
             infra/scripts/init-env.sh \
             infra/scripts/mock-camera.sh \
+            infra/scripts/tether-linux.sh \
             frontend/docker-entrypoint.sh \
             services/PrintSvc/scripts/export-win-dist.sh
 

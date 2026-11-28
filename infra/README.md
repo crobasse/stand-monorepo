@@ -123,6 +123,28 @@ Pour tester la chaîne d'ingestion (`watch/` → `IngestSvc` → Watermark/Resiz
 docker compose --profile mock-camera run --rm mock-camera --count 3 --interval 2 --verify
 ```
 
+### Mode faux appareil photo USB Linux visible dans `lsusb` (`--usb` + `gphoto2`)
+
+Pour tester toute la chaîne USB Linux (`dummy_hcd` + `FunctionFS` → `lsusb` → `gphoto2 --capture-tethered` → `watch/` → `IngestSvc`) sans boîtier physique :
+
+```bash
+# Terminal 1 — Monte un vrai périphérique USB PTP virtuel (classe 06/01/01) visible dans lsusb
+sudo ./scripts/mock-camera.sh --usb --interactive
+# (ou automatique : sudo ./scripts/mock-camera.sh --usb --count 5 --interval 4)
+
+# Vérifier qu'il apparaît bien dans lsusb et gphoto2 :
+lsusb
+gphoto2 --auto-detect
+
+# Terminal 2 — Lance le tethering USB Linux (identique à un vrai reflex) vers watch/ :
+./scripts/tether-linux.sh
+
+# Ou tout-en-un (appareil USB virtuel + tethering gphoto2 automatique) :
+sudo ./scripts/mock-camera.sh --usb --tether --count 5 --interval 4
+```
+
+*(Requiert un noyau Linux avec les modules `dummy_hcd`, `libcomposite` et `usb_f_fs` ; sur Debian/Ubuntu : `linux-modules-extra-$(uname -r)`.)*
+
 ---
 
 ## 6. Migration de données depuis l'ancien `stand-infra`

@@ -72,10 +72,30 @@ L'écran de la VM Windows reste accessible localement (uniquement depuis la mach
 
 `IngestSvc` n'est couplé à aucun logiciel propriétaire d'appareil photo : il surveille simplement le dossier `infra/volumes/capture/<STAND_ID>/watch/` (avec les permissions de l'utilisateur Linux détectées via `PUID`/`PGID`).
 
-Options courantes sous Linux pour alimenter ce dossier :
-- **CLI léger** : `gphoto2 --capture-tethered --filename "infra/volumes/capture/stand-a/watch/%Y%m%d_%H%M%S_%f.%C"`
-- **Interface graphique** : Darktable (mode prise de vue connectée) ou Entangle, pointés vers `watch/`
-- **Carte SD / Wi-Fi boîtier** : copie ou synchronisation `rsync` / FTP local vers un fichier temporaire renommé atomiquement en `.jpg` dans `watch/`.
+### 3.1. Script de tethering USB Linux prêt à l'emploi (`gphoto2`)
+Le dépôt fournit [`infra/scripts/tether-linux.sh`](../infra/scripts/tether-linux.sh), qui utilise `gphoto2 --capture-tethered` avec déplacement atomique (`.tether-staging/` → `watch/`) :
+```bash
+./infra/scripts/tether-linux.sh
+```
+Il fonctionne indifféremment avec un vrai reflex/hybride USB **ou** avec le faux appareil photo USB virtuel ci-dessous. Darktable ou Entangle peuvent aussi être pointés directement vers `watch/`.
+
+### 3.2. Tester sans vrai boîtier : faux appareil photo USB visible dans `lsusb`
+Pour valider toute la pile USB Linux (noyau + `lsusb` + `gphoto2`/Darktable + `IngestSvc`), le projet inclut un **appareil photo USB PTP virtuel** ([`infra/mock-camera/usb_ptp_camera.py`](../infra/mock-camera/usb_ptp_camera.py)) basé sur les modules noyau Linux `dummy_hcd`, `libcomposite` et `usb_f_fs` (FunctionFS), exposant un vrai périphérique **Still Image Class `06/01/01` (ISO 15740 PTP)** :
+
+```bash
+# Terminal 1 : crée le périphérique USB PTP virtuel (visible dans lsusb & gphoto2 --auto-detect)
+sudo ./infra/scripts/mock-camera.sh --usb --interactive
+
+# Vérification dans un second terminal :
+lsusb                     # -> ID 1d6b:0104 Association Ephemere Photo Stand Virtual Camera (PTP)
+gphoto2 --auto-detect     # -> USB PTP Class Camera
+./infra/scripts/tether-linux.sh
+
+# Ou en une seule commande (gadget USB virtuel + tethering automatique vers watch/) :
+sudo ./infra/scripts/mock-camera.sh --usb --tether --count 5 --interval 4
+```
+
+> Sur NixOS, si `lsusb` ou `gphoto2` ne sont pas installés globalement : `nix-shell -p usbutils gphoto2`. Sur Debian/Ubuntu : `sudo apt install gphoto2 usbutils linux-modules-extra-$(uname -r)`.
 
 ---
 
