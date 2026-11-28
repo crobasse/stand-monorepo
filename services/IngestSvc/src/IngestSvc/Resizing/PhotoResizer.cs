@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats.Jpeg;
 using SixLabors.ImageSharp.Processing;
 
 namespace IngestSvc.Resizing;
@@ -18,10 +19,14 @@ public sealed partial class PhotoResizer : IPhotoResizer
 
     public Stream Resize(Stream input)
     {
+        if (_options.MaxWidth <= 0 || _options.MaxHeight <= 0)
+            throw new InvalidOperationException("Resize MaxWidth and MaxHeight must be positive.");
+
         LogResizeStarted(_logger, _options.MaxWidth, _options.MaxHeight);
         try
         {
             using var image = Image.Load(input);
+            image.Mutate(ctx => ctx.AutoOrient());
 
             var (newWidth, newHeight) = CalculateDimensions(image.Width, image.Height);
 
@@ -29,7 +34,8 @@ public sealed partial class PhotoResizer : IPhotoResizer
                 image.Mutate(ctx => ctx.Resize(newWidth, newHeight));
 
             var output = new MemoryStream();
-            image.SaveAsJpeg(output);
+            int quality = Math.Clamp(_options.JpegQuality, 50, 100);
+            image.SaveAsJpeg(output, new JpegEncoder { Quality = quality });
             output.Seek(0, SeekOrigin.Begin);
             LogResizeCompleted(_logger, newWidth, newHeight);
             return output;
@@ -50,7 +56,7 @@ public sealed partial class PhotoResizer : IPhotoResizer
         var heightRatio = (double)_options.MaxHeight / originalHeight;
         var ratio = Math.Min(widthRatio, heightRatio);
 
-        return ((int)(originalWidth * ratio), (int)(originalHeight * ratio));
+        return (Math.Max(1, (int)(originalWidth * ratio)), Math.Max(1, (int)(originalHeight * ratio)));
     }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Resize started (max {MaxWidth}x{MaxHeight})")]
