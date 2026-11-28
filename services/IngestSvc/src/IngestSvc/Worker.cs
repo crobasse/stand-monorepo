@@ -10,7 +10,10 @@ namespace IngestSvc;
 
 public partial class Worker : BackgroundService
 {
+    private const int MaxUploadedFingerprintCache = 2048;
+
     private readonly ConcurrentDictionary<string, byte> _processingFiles = new();
+    private readonly ConcurrentDictionary<string, string> _uploadedPendingMove = new();
     private readonly ILogger<Worker> _logger;
     private readonly IOptions<WatcherOptions> _options;
     private readonly IFileSystemWatcherFactory _factory;
@@ -18,10 +21,11 @@ public partial class Worker : BackgroundService
     private readonly IPhotoResizer _resizer;
     private readonly IPhotoUploader _uploader;
     private readonly IPhotoWatermarker _watermarker;
-    private readonly SemaphoreSlim _semaphore = new(4);
+    private readonly SemaphoreSlim _semaphore;
     private readonly ConcurrentDictionary<Task, byte> _activeTasks = new();
     private readonly object _lock = new();
-    private bool _isShuttingDown = false;
+    private bool _isShuttingDown;
+    private volatile bool _isWatching;
     private CancellationToken _stoppingToken;
 
     public Worker(
@@ -40,33 +44,30 @@ public partial class Worker : BackgroundService
         _resizer = resizer;
         _uploader = uploader;
         _watermarker = watermarker;
+        _semaphore = new SemaphoreSlim(Math.Clamp(options.Value.MaxConcurrency, 1, 16));
     }
+
+    public bool IsWatching => _isWatching;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _stoppingToken = stoppingToken;
 
         if (!string.IsNullOrWhiteSpace(_options.Value.Path))
-        {
             Directory.CreateDirectory(_options.Value.Path);
-        }
 
         if (!string.IsNullOrWhiteSpace(_options.Value.ProcessedPath))
-        {
             Directory.CreateDirectory(_options.Value.ProcessedPath);
-        }
 
         if (!string.IsNullOrWhiteSpace(_options.Value.FailedPath))
-        {
             Directory.CreateDirectory(_options.Value.FailedPath);
-        }
 
         LogWaitingForMinio(_logger);
         try
         {
             await _uploader.EnsureReadyAsync(stoppingToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             return;
         }
@@ -79,13 +80,15 @@ public partial class Worker : BackgroundService
         using var watcher = _factory.Create(_options.Value.Path);
         watcher.Filter = "*";
         watcher.NotifyFilter = NotifyFilters.FileName;
-        watcher.InternalBufferSize = 65536; // Handle huge bursts up to ~1000 files
+        watcher.InternalBufferSize = 65536;
         watcher.Created += OnFileCreated;
+        watcher.Renamed += OnFileRenamed;
+        watcher.Error += OnWatcherError;
         watcher.EnableRaisingEvents = true;
+        _isWatching = true;
 
         LogWatching(_logger, _options.Value.Path);
 
-        // Sweep periodically in the background for any missed events or timeouts
         var sweepTask = Task.Run(async () =>
         {
             try
@@ -98,17 +101,22 @@ public partial class Worker : BackgroundService
                     SweepDirectory();
                 }
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+            }
         });
 
         try
         {
             var completedTask = await Task.WhenAny(sweepTask, Task.Delay(Timeout.Infinite, stoppingToken));
-            await completedTask; // bubbles up Faults
+            await completedTask;
         }
         catch (OperationCanceledException)
         {
-            // Allowed to throw during cancellation
+        }
+        finally
+        {
+            _isWatching = false;
         }
 
         if (stoppingToken.IsCancellationRequested)
@@ -121,11 +129,14 @@ public partial class Worker : BackgroundService
             }
 
             watcher.EnableRaisingEvents = false;
+            watcher.Created -= OnFileCreated;
+            watcher.Renamed -= OnFileRenamed;
+            watcher.Error -= OnWatcherError;
 
-            await sweepTask; // Ensure loop terminates completely
+            await sweepTask;
 
             var pendingTasks = _activeTasks.Keys.ToList();
-            if (pendingTasks.Any())
+            if (pendingTasks.Count > 0)
             {
                 LogWaitingForPending(_logger, pendingTasks.Count);
                 await Task.WhenAll(pendingTasks);
@@ -142,13 +153,7 @@ public partial class Worker : BackgroundService
             foreach (var existingFile in Directory.GetFiles(_options.Value.Path)
                      .Where(f => SupportedExtensions.Contains(Path.GetExtension(f))))
             {
-                lock (_lock)
-                {
-                    if (_isShuttingDown) return;
-                    var task = Task.Run(() => ProcessSafeAsync(existingFile, _stoppingToken));
-                    _activeTasks.TryAdd(task, 0);
-                    _ = task.ContinueWith(t => _activeTasks.TryRemove(t, out _));
-                }
+                EnqueueFile(existingFile);
             }
         }
         catch (Exception ex)
@@ -164,10 +169,36 @@ public partial class Worker : BackgroundService
     {
         if (!SupportedExtensions.Contains(Path.GetExtension(e.FullPath)))
             return;
+
+        EnqueueFile(e.FullPath);
+    }
+
+    private void OnFileRenamed(object sender, RenamedEventArgs e)
+    {
+        if (!SupportedExtensions.Contains(Path.GetExtension(e.FullPath)))
+            return;
+
+        EnqueueFile(e.FullPath);
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        LogWatcherBufferError(_logger, e.GetException());
+        SweepDirectory();
+    }
+
+    private void EnqueueFile(string fullPath)
+    {
+        if (_processingFiles.ContainsKey(fullPath))
+            return;
+
         lock (_lock)
         {
             if (_isShuttingDown) return;
-            var task = Task.Run(() => ProcessSafeAsync(e.FullPath, _stoppingToken));
+            if (!_processingFiles.TryAdd(fullPath, 0))
+                return;
+
+            var task = Task.Run(() => ProcessSafeAsync(fullPath, _stoppingToken));
             _activeTasks.TryAdd(task, 0);
             _ = task.ContinueWith(t => _activeTasks.TryRemove(t, out _));
         }
@@ -175,14 +206,11 @@ public partial class Worker : BackgroundService
 
     private async Task ProcessSafeAsync(string fullPath, CancellationToken token)
     {
-        if (!_processingFiles.TryAdd(fullPath, 0))
-            return; // Already being processed by sweep or watcher
-
         try
         {
             await ProcessFileAsync(fullPath, token);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             LogProcessingCancelled(_logger, fullPath);
         }
@@ -196,33 +224,99 @@ public partial class Worker : BackgroundService
         }
     }
 
-    internal async Task ProcessFileAsync(string fullPath, CancellationToken token = default)
+    internal async Task ProcessFileAsync(
+        string fullPath,
+        CancellationToken token = default,
+        int readinessMaxAttempts = 240,
+        int readinessDelayMs = 500)
     {
-        await WaitForFileReadyAsync(fullPath, token);
-        var key = _namer.Generate();
-        LogFileDetected(_logger, fullPath, key);
+        string correlationId = Guid.NewGuid().ToString("N");
+        string key = _namer.Generate();
+
+        using IDisposable? scope = _logger.BeginScope(new Dictionary<string, object?>
+        {
+            ["service_name"] = "ingest-svc",
+            ["correlation_id"] = correlationId,
+            ["photo_key"] = key
+        });
+
+        // If a previous run already uploaded this exact file but failed to move it, only retry the move.
+        string? fingerprint = TryComputeFileFingerprint(fullPath);
+        if (fingerprint is not null
+            && _uploadedPendingMove.TryGetValue(fullPath, out var uploadedFp)
+            && uploadedFp == fingerprint)
+        {
+            if (TryMoveFileSafely(fullPath, _options.Value.ProcessedPath, key, uploadSuccess: true))
+            {
+                _uploadedPendingMove.TryRemove(fullPath, out _);
+            }
+            return;
+        }
 
         bool uploadSuccess = false;
+
+        try
+        {
+            await WaitForFileReadyAsync(fullPath, token, readinessMaxAttempts, readinessDelayMs);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (TimeoutException ex)
+        {
+            LogFileReadinessTimeout(_logger, ex, fullPath);
+            TryMoveFileSafely(fullPath, _options.Value.FailedPath, key, uploadSuccess: false);
+            return;
+        }
+
+        LogFileDetected(_logger, fullPath, key);
 
         await _semaphore.WaitAsync(token);
         try
         {
+            var fileInfo = new FileInfo(fullPath);
+            long maxFileSize = _options.Value.MaxFileSizeBytes > 0 ? _options.Value.MaxFileSizeBytes : 50L * 1024 * 1024;
+            if (fileInfo.Length <= 0 || fileInfo.Length > maxFileSize)
+            {
+                throw new InvalidDataException($"File size {fileInfo.Length} bytes is out of allowed range (1..{maxFileSize}).");
+            }
+
             using (var file = File.OpenRead(fullPath))
             {
-                using var raw = new MemoryStream();
-                await file.CopyToAsync(raw);
+                using var raw = new MemoryStream((int)Math.Min(fileInfo.Length, int.MaxValue));
+                await file.CopyToAsync(raw, token);
+
+                if (!HasValidJpegHeader(raw))
+                {
+                    throw new InvalidDataException($"File '{Path.GetFileName(fullPath)}' does not have a valid JPEG header.");
+                }
 
                 raw.Seek(0, SeekOrigin.Begin);
-                using var fullRes = _watermarker.Apply(raw);
+                Stream fullRes = _watermarker.Apply(raw);
+                try
+                {
+                    var fullResBytes = fullRes is MemoryStream ms ? ms.ToArray() : ReadAllBytes(fullRes);
+                    using var forResize = new MemoryStream(fullResBytes, writable: false);
+                    using var lowRes = _resizer.Resize(forResize);
 
-                var fullResBytes = fullRes is MemoryStream ms ? ms.ToArray() : ReadAllBytes(fullRes);
-                using var forResize = new MemoryStream(fullResBytes);
-                using var lowRes = _resizer.Resize(forResize);
-
-                using var fullResUpload = new MemoryStream(fullResBytes);
-                await _uploader.UploadAsync(key, fullResUpload, lowRes);
-                uploadSuccess = true;
+                    using var fullResUpload = new MemoryStream(fullResBytes, writable: false);
+                    await _uploader.UploadAsync(key, fullResUpload, lowRes, token);
+                    uploadSuccess = true;
+                }
+                finally
+                {
+                    if (!ReferenceEquals(fullRes, raw))
+                    {
+                        fullRes.Dispose();
+                    }
+                }
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Leave file in watch/ so next boot ingests it instead of moving it to failed/
+            throw;
         }
         catch (Exception ex)
         {
@@ -234,25 +328,78 @@ public partial class Worker : BackgroundService
         }
 
         var destFolder = uploadSuccess ? _options.Value.ProcessedPath : _options.Value.FailedPath;
-
         if (string.IsNullOrWhiteSpace(destFolder))
-        {
             return;
+
+        bool moved = TryMoveFileSafely(fullPath, destFolder, key, uploadSuccess);
+        if (uploadSuccess && !moved)
+        {
+            string? fp = TryComputeFileFingerprint(fullPath);
+            if (fp is not null && _uploadedPendingMove.Count < MaxUploadedFingerprintCache)
+            {
+                _uploadedPendingMove[fullPath] = fp;
+            }
         }
+    }
+
+    internal static bool HasValidJpegHeader(MemoryStream stream)
+    {
+        if (stream.Length < 3)
+            return false;
+
+        stream.Seek(0, SeekOrigin.Begin);
+        Span<byte> header = stackalloc byte[3];
+        int read = stream.Read(header);
+        return read == 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF;
+    }
+
+    private bool TryMoveFileSafely(string fullPath, string destFolder, string key, bool uploadSuccess)
+    {
+        if (string.IsNullOrWhiteSpace(destFolder))
+            return false;
 
         try
         {
-            var destPath = Path.Combine(destFolder, Path.GetFileName(fullPath));
-            File.Move(fullPath, destPath, overwrite: true);
+            string fileName = Path.GetFileName(fullPath);
+            string destPath = Path.Combine(destFolder, fileName);
+
+            // Avoid silently overwriting an existing archived photo from another SD card
+            if (File.Exists(destPath))
+            {
+                string stem = Path.GetFileNameWithoutExtension(fileName);
+                string ext = Path.GetExtension(fileName);
+                string suffix = Path.GetFileNameWithoutExtension(key);
+                destPath = Path.Combine(destFolder, $"{stem}_{suffix}{ext}");
+            }
+
+            File.Move(fullPath, destPath, overwrite: false);
 
             if (uploadSuccess)
                 LogFileMovedToProcessed(_logger, fullPath);
             else
                 LogFileMovedToFailed(_logger, fullPath);
+
+            return true;
         }
         catch (Exception ex)
         {
             LogFileMoveError(_logger, ex, fullPath, destFolder);
+            return false;
+        }
+    }
+
+    private static string? TryComputeFileFingerprint(string fullPath)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (!info.Exists)
+                return null;
+            return $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -266,7 +413,7 @@ public partial class Worker : BackgroundService
     internal static async Task WaitForFileReadyAsync(
         string path,
         CancellationToken cancellationToken = default,
-        int maxAttempts = 240, // 2 minutes timeout to support massive parallel copying
+        int maxAttempts = 240,
         int delayMs = 500)
     {
         long previousSize = -1;
@@ -289,11 +436,9 @@ public partial class Worker : BackgroundService
             }
             catch (IOException)
             {
-                // File not yet accessible
             }
             catch (UnauthorizedAccessException)
             {
-                // File permissions being set
             }
 
             await Task.Delay(delayMs, cancellationToken);
@@ -303,14 +448,17 @@ public partial class Worker : BackgroundService
             $"File not ready after {maxAttempts * delayMs / 1000}s: {path}");
     }
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Waiting for MinIO to become ready...")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "Waiting for S3 storage to become ready...")]
     private static partial void LogWaitingForMinio(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Critical, Message = "Failed to ensure MinIO readiness. Shutting down worker.")]
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Failed to ensure S3 readiness. Shutting down worker.")]
     private static partial void LogMinioReadinessFailure(ILogger logger, Exception ex);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Watching {Path}")]
     private static partial void LogWatching(ILogger logger, string path);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "FileSystemWatcher error detected; triggering fallback directory sweep.")]
+    private static partial void LogWatcherBufferError(ILogger logger, Exception ex);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Shutdown initiated (SIGTERM received).")]
     private static partial void LogShutdownInitiated(ILogger logger);
@@ -329,6 +477,9 @@ public partial class Worker : BackgroundService
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled error processing {Path}.")]
     private static partial void LogProcessingError(ILogger logger, Exception ex, string path);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "File readiness timed out for {Path}; moving to failed.")]
+    private static partial void LogFileReadinessTimeout(ILogger logger, Exception ex, string path);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "File detected: {Path} -> key {Key}")]
     private static partial void LogFileDetected(ILogger logger, string path, string key);
