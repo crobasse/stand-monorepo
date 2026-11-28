@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build context: services/ (docker build -f PrintSvc/Dockerfile.win-publish services/)
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 ENV DOTNET_SYSTEM_NET_DISABLEIPV6=1 \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     NUGET_XMLDOC_MODE=skip
