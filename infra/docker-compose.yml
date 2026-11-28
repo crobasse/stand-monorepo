@@ -14,6 +14,10 @@ services:
     read_only: true
     cap_drop:
       - ALL
+    # Le binaire caddy porte la file-capability cap_net_bind_service : sans elle dans
+    # le jeu de capacités, l'exec échoue ("operation not permitted").
+    cap_add:
+      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -260,6 +264,8 @@ services:
     build:
       context: ../services
       dockerfile: JobSvc/Dockerfile
+      # Évite les blocages TLS (MTU/PMTU) du pont Docker par défaut pendant `dotnet restore`
+      network: host
     cap_drop:
       - ALL
     security_opt:
@@ -310,6 +316,7 @@ services:
     build:
       context: ../services
       dockerfile: IngestSvc/Dockerfile
+      network: host
     user: "${PUID:-1000}:${PGID:-1000}"
     cap_drop:
       - ALL
