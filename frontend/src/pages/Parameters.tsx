@@ -1,6 +1,6 @@
-import { useTicket } from "@/context/ticket/TicketProvider";
-import { useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
+import { useTicket } from "@/context/ticket/TicketProvider";
 
 export default function Parameters() {
   const { ticketNumber, setTicketNumber, maxTicketNumber, setMaxTicketNumber } =
@@ -8,13 +8,38 @@ export default function Parameters() {
   const [input, setInput] = useState(String(ticketNumber));
   const [inputMax, setInputMax] = useState(String(maxTicketNumber));
   const [saved, setSaved] = useState(false);
+  const savedTimerRef = useRef<number | null>(null);
 
-  function handleSave() {
+  useEffect(() => {
+    setInput(String(ticketNumber));
+  }, [ticketNumber]);
+
+  useEffect(() => {
+    setInputMax(String(maxTicketNumber));
+  }, [maxTicketNumber]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  function handleSave(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
     const parsed = Number.parseInt(input, 10);
     const maxParsed = Number.parseInt(inputMax, 10);
 
-    if (Number.isNaN(parsed) || Number.isNaN(maxParsed)) {
-      toast.error("Veuillez entrer des nombres valides pour les deux champs.");
+    if (
+      !Number.isFinite(parsed) ||
+      !Number.isFinite(maxParsed) ||
+      parsed < 1 ||
+      maxParsed < 1
+    ) {
+      toast.error(
+        "Veuillez entrer des nombres entiers positifs (≥ 1) pour les deux champs.",
+      );
       return;
     }
 
@@ -26,63 +51,86 @@ export default function Parameters() {
     }
 
     setTicketNumber(parsed);
-
     setMaxTicketNumber(maxParsed);
     setSaved(true);
     toast.success("Paramètres enregistrés avec succès !");
-    setTimeout(() => setSaved(false), 2000);
+
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+    }
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      setSaved(false);
+    }, 2000);
   }
 
   return (
-    <main className="p-6 p-x-12">
-      <h1 className="text-xl font-semibold text-stone-800 mb-6">Paramètres</h1>
+    <main className="p-6 px-12 max-w-2xl w-full mx-auto">
+      <h1 className="text-xl font-semibold text-foreground mb-6 text-left">
+        Paramètres
+      </h1>
 
-      <div className="border border-muted rounded-xl p-4 gap-5 flex flex-col w-full items-start text-left">
+      <form
+        onSubmit={handleSave}
+        className="border border-border rounded-xl p-5 gap-5 flex flex-col w-full items-start text-left"
+      >
         <div className="flex gap-1 w-full flex-col">
-          <label className="text-sm font-medium text-foreground">
+          <label
+            htmlFor="ticket-number"
+            className="text-sm font-medium text-foreground"
+          >
             Numéro de ticket actuel
           </label>
           <p className="text-xs text-muted-foreground text-left">
-            S'incrémente automatiquement après chaque impression. Modifiez-le
-            lors d'un changement de carnet.
+            S&apos;incrémente automatiquement après chaque impression.
+            Modifiez-le lors d&apos;un changement de carnet.
           </p>
           <input
+            id="ticket-number"
             type="number"
             min={1}
+            step={1}
             value={input}
             onChange={(e) => {
               setInput(e.target.value);
               setSaved(false);
             }}
-            className="w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:ring-1 shrink"
+            className="w-full px-3 py-2 border border-input bg-background rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-ring shrink"
           />
         </div>
+
         <div className="flex gap-1 w-full flex-col">
-          <label className="text-sm font-medium text-foreground">
+          <label
+            htmlFor="max-ticket-number"
+            className="text-sm font-medium text-foreground"
+          >
             Ticket Max
           </label>
           <p className="text-xs text-muted-foreground text-left">
-            Numéro du dernier ticket du carnet. Modifiez-le lors d'un changement
-            de carnet.
+            Numéro du dernier ticket du carnet. Modifiez-le lors d&apos;un
+            changement de carnet.
           </p>
           <input
+            id="max-ticket-number"
             type="number"
             min={1}
+            step={1}
             value={inputMax}
             onChange={(e) => {
               setInputMax(e.target.value);
               setSaved(false);
             }}
-            className="w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:ring-1 shrink"
+            className="w-full px-3 py-2 border border-input bg-background rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-ring shrink"
           />
         </div>
+
         <button
-          onClick={handleSave}
-          className="px-4 py-2 w-full rounded-lg text-sm bg-foreground text-background hover:bg-muted-foreground transition-colors"
+          type="submit"
+          className="px-4 py-2 w-full rounded-lg text-sm font-medium bg-foreground text-background hover:bg-primary/80 transition-colors"
         >
           {saved ? "Enregistré" : "Enregistrer"}
         </button>
-      </div>
+      </form>
     </main>
   );
 }

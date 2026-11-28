@@ -6,7 +6,7 @@ export default function NavBar() {
     isActive ? "font-bold" : "opacity-60 hover:opacity-100";
 
   return (
-    <nav className="w-full flex items-center gap-4 px-6 py-3 border-b border-t-muted">
+    <nav className="w-full flex items-center gap-4 px-6 py-3 border-b border-border">
       <NavLink to="/" end className={className}>
         Galerie
       </NavLink>

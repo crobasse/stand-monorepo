@@ -1,4 +1,5 @@
-import { useSubmitJob } from "@/hooks/useSumbitJob";
+import { Image as ImageIcon } from "lucide-react";
+import { useSubmitJob } from "@/hooks/useSubmitJob";
 import { useTicket } from "../context/ticket/TicketProvider";
 import { type Photo } from "../hooks/usePhotos";
 import { Button } from "./ui/button";
@@ -6,7 +7,7 @@ import QuantityButtons from "./QuantityButtons";
 
 interface Props {
   photos: Photo[];
-  onClick: (index: number) => void;
+  onClick: (photoKey: string) => void;
 }
 
 export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
@@ -21,9 +22,9 @@ export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
   const isEmpty = selectedEntries.length === 0;
 
   return (
-    <aside className="w-72 shrink-0 flex flex-col border-l border-stone-20 h-[calc(100vh-48px)] sticky top-12 overflow-hidden">
+    <aside className="w-72 shrink-0 flex flex-col border-l border-border h-[calc(100vh-48px)] sticky top-12 overflow-hidden">
       {/* Header */}
-      <div className="px-4 py-3 border-b border-t-muted-foreground">
+      <div className="px-4 py-3 border-b border-border">
         <p className="text-lg text-accent-foreground uppercase tracking-wide font-bold mb-0.5">
           {`Ticket #${ticketNumber}`}
         </p>
@@ -54,6 +55,7 @@ export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
         ) : (
           selectedEntries.map(([key]) => {
             const photo = photoMap.get(key);
+            const shortName = key.split("/").pop() ?? key;
             return (
               <div
                 key={key}
@@ -61,16 +63,30 @@ export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
               >
                 {/* Thumbnail */}
                 {photo ? (
-                  <img
-                    src={photo.url}
-                    alt={key}
-                    className="w-20 h-20 rounded object-cover shrink-0 bg-stone-100"
-                    onClick={() =>
-                      onClick(photos.findIndex((p) => p.key === key)!)
-                    }
-                  />
+                  <button
+                    type="button"
+                    onClick={() => onClick(key)}
+                    aria-label={`Voir ${shortName}`}
+                    className="w-20 h-20 rounded overflow-hidden shrink-0 bg-stone-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <img
+                      src={photo.url}
+                      alt={shortName}
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
                 ) : (
-                  <div className="w-20 h-20 rounded bg-stone-100 shrink-0 animate-pulse" />
+                  <div
+                    title={key}
+                    className="w-20 h-20 rounded bg-stone-800 border border-border shrink-0 flex flex-col items-center justify-center gap-1 px-1 text-stone-400"
+                  >
+                    <ImageIcon className="size-4 shrink-0" />
+                    <span className="text-[10px] leading-tight truncate max-w-full">
+                      {shortName}
+                    </span>
+                  </div>
                 )}
 
                 <div className="flex items-center justify-center w-full">
@@ -83,8 +99,9 @@ export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
       </div>
 
       {/* Actions */}
-      <div className="px-3 py-3 border-t space-y-5">
+      <div className="px-3 py-3 border-t border-border space-y-3">
         <Button
+          type="button"
           onClick={submit}
           disabled={isEmpty || isPending}
           className="w-full py-5 text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
@@ -92,10 +109,11 @@ export default function TicketSidebar({ photos, onClick }: Readonly<Props>) {
           {isPending ? "Envoi…" : `Imprimer #${ticketNumber}`}
         </Button>
         <Button
+          type="button"
           onClick={clear}
           disabled={isEmpty}
           variant="outline"
-          className="w-full py-5 text-sm font-medium text-red-500 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          className="w-full py-5 text-sm font-medium text-red-500 hover:bg-red-950/40 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
           Annuler le ticket
         </Button>
