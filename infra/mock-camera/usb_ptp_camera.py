@@ -403,10 +403,12 @@ class PtpResponder:
                 # Re-opening cleanly handles stale sessions after an unclean host disconnect
                 self._session_open = True
                 self._session_id = params[0] if params else 1
+            print(f"[usb-ptp] PTP session opened (id={self._session_id})", flush=True)
             return None, pack_ptp_params(PTP_CONTAINER_RESPONSE, PTP_RC_OK, tx_id), []
 
         if opcode == PTP_OC_CLOSE_SESSION:
             self.reset_session()
+            print("[usb-ptp] PTP session closed", flush=True)
             return None, pack_ptp_params(PTP_CONTAINER_RESPONSE, PTP_RC_OK, tx_id), []
 
         if not self.session_open:
@@ -457,6 +459,10 @@ class PtpResponder:
             photo = self._get_photo(params)
             if photo is None:
                 return None, pack_ptp_params(PTP_CONTAINER_RESPONSE, PTP_RC_INVALID_OBJECT_HANDLE, tx_id), []
+            print(
+                f"[usb-ptp] Transferring over USB: handle={photo.handle} {photo.filename} ({len(photo.data) / 1024:.1f} KiB)",
+                flush=True,
+            )
             return (
                 pack_ptp_container(PTP_CONTAINER_DATA, opcode, tx_id, photo.data),
                 pack_ptp_params(PTP_CONTAINER_RESPONSE, PTP_RC_OK, tx_id),
@@ -666,8 +672,10 @@ class VirtualUsbPtpGadget:
         if os.geteuid() != 0:
             raise PermissionError("Creating a Linux virtual USB device requires root (run with sudo).")
 
-        # Clean up any leftover gadget from a crashed prior run
+        # Clean up any leftover gadget from a crashed prior run, then reset stop flag before starting threads
         self.cleanup(quiet=True)
+        self._stop_event.clear()
+        self._enabled_event.clear()
 
         for mod in ("dummy_hcd", "libcomposite", "usb_f_fs"):
             res = _run_cmd(["modprobe", mod], check=False)
@@ -704,10 +712,15 @@ class VirtualUsbPtpGadget:
         self.ffs_mount.mkdir(parents=True, exist_ok=True)
         _run_cmd(["mount", "-t", "functionfs", "ptp", str(self.ffs_mount)])
 
-        # Write descriptors & strings to ep0 BEFORE binding UDC
+        # Write descriptors & strings to ep0 BEFORE opening data endpoints or binding UDC
         self._ep0_fd = os.open(str(self.ffs_mount / "ep0"), os.O_RDWR)
         os.write(self._ep0_fd, build_functionfs_descriptors_v2())
         os.write(self._ep0_fd, build_functionfs_strings("PTP"))
+
+        # Open data/interrupt endpoints with O_RDWR before binding UDC (canonical FunctionFS sequence)
+        self._ep1_fd = os.open(str(self.ffs_mount / "ep1"), os.O_RDWR)
+        self._ep2_fd = os.open(str(self.ffs_mount / "ep2"), os.O_RDWR)
+        self._ep3_fd = os.open(str(self.ffs_mount / "ep3"), os.O_RDWR)
 
         # Start ep0 control listener before UDC bind so BIND/ENABLE events are handled immediately
         t_ep0 = threading.Thread(target=self._ep0_loop, name="ffs-ep0", daemon=True)
@@ -725,10 +738,6 @@ class VirtualUsbPtpGadget:
                     os.chmod(dev_node, 0o666)
                 except OSError:
                     pass
-
-        self._ep1_fd = os.open(str(self.ffs_mount / "ep1"), os.O_WRONLY)
-        self._ep2_fd = os.open(str(self.ffs_mount / "ep2"), os.O_RDONLY)
-        self._ep3_fd = os.open(str(self.ffs_mount / "ep3"), os.O_WRONLY)
 
         t_bulk = threading.Thread(target=self._bulk_ptp_loop, name="ffs-bulk", daemon=True)
         t_int = threading.Thread(target=self._interrupt_event_loop, name="ffs-int", daemon=True)
@@ -761,15 +770,19 @@ class VirtualUsbPtpGadget:
             try:
                 raw = os.read(self._ep0_fd, 12)
             except OSError as exc:
-                if exc.errno in (errno.EINTR, errno.EAGAIN):
-                    continue
-                break
+                if exc.errno == errno.EBADF or self._stop_event.is_set():
+                    break
+                if exc.errno not in (errno.EINTR, errno.EAGAIN):
+                    print(f"[usb-ptp] ep0 read warning: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(0.05)
+                continue
             if len(raw) < 12:
                 continue
 
             ev_type, b_req_type, b_req, _w_val, _w_idx, w_len = parse_functionfs_event(raw)
             if ev_type == FUNCTIONFS_ENABLE:
                 self._enabled_event.set()
+                print("[usb-ptp] USB interface ENABLED (ready for PTP commands)", flush=True)
             elif ev_type in (FUNCTIONFS_DISABLE, FUNCTIONFS_UNBIND):
                 self._enabled_event.clear()
                 self.responder.reset_session()
@@ -784,32 +797,42 @@ class VirtualUsbPtpGadget:
                 # 4-byte Still Image Device Status: wLength=4, Code=PTP_RC_OK (0x2001)
                 os.write(self._ep0_fd, struct.pack("<HH", 4, PTP_RC_OK))
             elif b_req in (SIC_REQ_CANCEL, SIC_REQ_DEVICE_RESET) and not is_in:
-                if w_len > 0:
-                    os.read(self._ep0_fd, w_len)
-                else:
-                    os.write(self._ep0_fd, b"")
+                # In Linux FunctionFS, OUT control requests are ACKed via read(ep0, wLength) (including wLength=0)
+                os.read(self._ep0_fd, w_len)
             elif is_in:
                 os.write(self._ep0_fd, b"\x00" * min(w_len, 64))
             else:
-                if w_len > 0:
-                    os.read(self._ep0_fd, w_len)
-                else:
-                    os.write(self._ep0_fd, b"")
+                os.read(self._ep0_fd, w_len)
         except OSError:
             pass
 
     def _bulk_ptp_loop(self) -> None:
         assert self._ep1_fd is not None and self._ep2_fd is not None
+        recoverable = {
+            errno.EINTR,
+            errno.EAGAIN,
+            errno.ESHUTDOWN,
+            errno.ENODEV,
+            errno.ECONNRESET,
+            errno.EPIPE,
+            errno.ECANCELED,
+            errno.EIO,
+            errno.EBUSY,
+        }
         while not self._stop_event.is_set():
             if not self._enabled_event.wait(timeout=0.25):
                 continue
             try:
                 cmd = os.read(self._ep2_fd, 4096)
             except OSError as exc:
-                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.ESHUTDOWN, errno.ENODEV):
+                if exc.errno == errno.EBADF or self._stop_event.is_set():
+                    break
+                if exc.errno in recoverable:
                     time.sleep(0.05)
                     continue
-                break
+                print(f"[usb-ptp] Bulk OUT read warning: {exc}", file=sys.stderr, flush=True)
+                time.sleep(0.1)
+                continue
             if not cmd:
                 time.sleep(0.05)
                 continue
@@ -825,8 +848,10 @@ class VirtualUsbPtpGadget:
                     self._write_all(self._ep1_fd, data_block)
                 self._write_all(self._ep1_fd, resp_block)
             except OSError as exc:
-                if exc.errno not in (errno.ESHUTDOWN, errno.ENODEV, errno.EPIPE):
-                    print(f"[usb-ptp] Bulk IN write error: {exc}", file=sys.stderr, flush=True)
+                if exc.errno == errno.EBADF or self._stop_event.is_set():
+                    break
+                if exc.errno not in recoverable:
+                    print(f"[usb-ptp] Bulk IN write warning: {exc}", file=sys.stderr, flush=True)
                 continue
 
             if events:
@@ -929,6 +954,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Intervalle en secondes entre deux prises automatiques (défaut: 5).",
     )
     parser.add_argument(
+        "--initial-delay",
+        type=float,
+        default=0.0,
+        help="Délai initial en secondes avant la 1re prise (utile avec --tether pour laisser gphoto2 se connecter).",
+    )
+    parser.add_argument(
         "--orientation",
         choices=["auto", "landscape", "portrait", "exif-rotated"],
         default="auto",
@@ -1005,6 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
                 state = "envoyé en USB PTP" if responder.session_open else "stocké sur SD virtuelle (en attente gphoto2)"
                 print(f"[SHOT #{photo.sequence_number:03d}] {photo.filename} ({len(photo.data)/1024:.1f} KiB) — {state}", flush=True)
         else:
+            if args.initial_delay > 0:
+                stop_requested.wait(timeout=args.initial_delay)
             shot = 0
             while not stop_requested.is_set():
                 if args.count > 0 and shot >= args.count:

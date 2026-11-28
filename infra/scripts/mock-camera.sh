@@ -88,15 +88,17 @@ if [ "$USB_MODE" -eq 1 ]; then
       target_stand="${STAND_ID:-$STAND_ID_DEFAULT}"
       target_capture="${MOCK_CAPTURE_DIR:-$CAPTURE_DIR_DEFAULT}"
       if [ -n "${SUDO_USER:-}" ] && command -v runuser >/dev/null 2>&1; then
-        exec runuser -u "$SUDO_USER" -- env STAND_ID="$target_stand" CAPTURE_DIR="$target_capture" "$TETHER_SH"
+        exec runuser -u "$SUDO_USER" -- env PATH="$PATH" STAND_ID="$target_stand" CAPTURE_DIR="$target_capture" "$TETHER_SH"
       else
-        exec env STAND_ID="$target_stand" CAPTURE_DIR="$target_capture" "$TETHER_SH"
+        exec env PATH="$PATH" STAND_ID="$target_stand" CAPTURE_DIR="$target_capture" "$TETHER_SH"
       fi
     ) &
     TETHER_PID="$!"
+    STAND_ID="${STAND_ID:-$STAND_ID_DEFAULT}" python3 -B "$USB_PTP_PY" --initial-delay 4 "$@"
+    exit $?
   fi
 
-  STAND_ID="${STAND_ID:-$STAND_ID_DEFAULT}" python3 "$USB_PTP_PY" "$@"
+  STAND_ID="${STAND_ID:-$STAND_ID_DEFAULT}" python3 -B "$USB_PTP_PY" "$@"
   exit $?
 fi
 
@@ -105,7 +107,7 @@ if command -v python3 >/dev/null 2>&1; then
     STAND_ID="${STAND_ID:-$STAND_ID_DEFAULT}" \
     MOCK_CAPTURE_DIR="${MOCK_CAPTURE_DIR:-$CAPTURE_DIR_DEFAULT}" \
     MOCK_CAMERA_API_URL="${MOCK_CAMERA_API_URL:-$API_URL_DEFAULT}" \
-    python3 "$MOCK_PY" "$@"
+    python3 -B "$MOCK_PY" "$@"
 fi
 
 if command -v docker >/dev/null 2>&1; then
