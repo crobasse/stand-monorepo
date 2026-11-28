@@ -1,0 +1,14 @@
+.git
+.github
+.vs
+.vscode
+**/bin
+**/obj
+**/TestResults
+**/tests
+**/*.user
+**/*.suo
+**/.env
+**/.env.*
+**/appsettings.local.json
+**/*.md

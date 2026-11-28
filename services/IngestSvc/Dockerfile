@@ -1,9 +1,15 @@
+# Build context: services/ (docker build -f IngestSvc/Dockerfile services/)
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
 WORKDIR /src
-COPY src/IngestSvc/IngestSvc.csproj src/IngestSvc/
-RUN dotnet restore src/IngestSvc/IngestSvc.csproj
-COPY src/ src/
-RUN dotnet publish src/IngestSvc/IngestSvc.csproj -c Release -o /app/publish --no-restore
+
+COPY Directory.Build.props Directory.Packages.props ./
+COPY Stand.Contracts/src/Stand.Contracts/Stand.Contracts.csproj Stand.Contracts/src/Stand.Contracts/
+COPY IngestSvc/src/IngestSvc/IngestSvc.csproj IngestSvc/src/IngestSvc/
+RUN dotnet restore IngestSvc/src/IngestSvc/IngestSvc.csproj
+
+COPY Stand.Contracts/src/ Stand.Contracts/src/
+COPY IngestSvc/src/ IngestSvc/src/
+RUN dotnet publish IngestSvc/src/IngestSvc/IngestSvc.csproj -c Release -o /app/publish --no-restore
 
 FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS final
 WORKDIR /app

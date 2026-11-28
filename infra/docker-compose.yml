@@ -257,7 +257,9 @@ services:
 
   job-svc:
     profiles: [primary]
-    build: ../services/JobSvc
+    build:
+      context: ../services
+      dockerfile: JobSvc/Dockerfile
     cap_drop:
       - ALL
     security_opt:
@@ -305,7 +307,9 @@ services:
 
   ingest-svc:
     profiles: [primary, secondary]
-    build: ../services/IngestSvc
+    build:
+      context: ../services
+      dockerfile: IngestSvc/Dockerfile
     user: "${PUID:-1000}:${PGID:-1000}"
     cap_drop:
       - ALL
@@ -390,8 +394,8 @@ services:
   print-svc-builder:
     profiles: [print-vm]
     build:
-      context: ../services/PrintSvc
-      dockerfile: Dockerfile.win-publish
+      context: ../services
+      dockerfile: PrintSvc/Dockerfile.win-publish
       network: host
     security_opt:
       - no-new-privileges:true

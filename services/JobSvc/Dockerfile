@@ -1,9 +1,15 @@
+# Build context: services/ (docker build -f JobSvc/Dockerfile services/)
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
 WORKDIR /src
-COPY src/JobSvc/JobSvc.csproj src/JobSvc/
-RUN dotnet restore src/JobSvc/JobSvc.csproj
-COPY src/ src/
-RUN dotnet publish src/JobSvc/JobSvc.csproj -c Release -o /app/publish --no-restore
+
+COPY Directory.Build.props Directory.Packages.props ./
+COPY Stand.Contracts/src/Stand.Contracts/Stand.Contracts.csproj Stand.Contracts/src/Stand.Contracts/
+COPY JobSvc/src/JobSvc/JobSvc.csproj JobSvc/src/JobSvc/
+RUN dotnet restore JobSvc/src/JobSvc/JobSvc.csproj
+
+COPY Stand.Contracts/src/ Stand.Contracts/src/
+COPY JobSvc/src/ JobSvc/src/
+RUN dotnet publish JobSvc/src/JobSvc/JobSvc.csproj -c Release -o /app/publish --no-restore
 
 FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS final
 WORKDIR /app
