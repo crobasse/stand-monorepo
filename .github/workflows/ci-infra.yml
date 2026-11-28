@@ -1,0 +1,60 @@
+name: CI (Infra & Scripts)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "frontend/docker-entrypoint.sh"
+      - "services/PrintSvc/scripts/**"
+      - ".github/workflows/ci-infra.yml"
+  pull_request:
+    paths:
+      - "infra/**"
+      - "frontend/docker-entrypoint.sh"
+      - "services/PrintSvc/scripts/**"
+      - ".github/workflows/ci-infra.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-infra-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate-infra:
+    name: ShellCheck, Docker Compose & Caddyfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint POSIX shell scripts with ShellCheck
+        run: |
+          shellcheck \
+            infra/scripts/init-env.sh \
+            frontend/docker-entrypoint.sh \
+            services/PrintSvc/scripts/export-win-dist.sh
+
+      - name: Validate Docker Compose profiles
+        env:
+          S3_SECRET_KEY: ci-dummy-secret
+        run: |
+          for profile in "primary" "primary,tools" "primary,print-vm" "secondary" "secondary,print-vm"; do
+            echo "Validating profile: $profile"
+            COMPOSE_PROFILES="$profile" docker compose -f infra/docker-compose.yml config --quiet
+          done
+          echo "Validating double-PC override"
+          COMPOSE_PROFILES=primary docker compose \
+            -f infra/docker-compose.yml \
+            -f infra/docker-compose.double-pc.yml \
+            config --quiet
+
+      - name: Validate Caddyfile syntax
+        run: |
+          docker run --rm \
+            -v "${PWD}/infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.10-alpine \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
