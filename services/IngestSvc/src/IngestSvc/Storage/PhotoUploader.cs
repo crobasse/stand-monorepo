@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Minio;
 using Minio.DataModel.Args;
+using Minio.Exceptions;
 
 namespace IngestSvc.Storage;
 
@@ -10,6 +11,8 @@ public sealed partial class PhotoUploader : IPhotoUploader
     private readonly IMinioClient _client;
     private readonly StorageOptions _options;
     private readonly ILogger<PhotoUploader> _logger;
+
+    private sealed class BucketNotReadyException(string message) : Exception(message);
 
     public PhotoUploader(
         IMinioClient client,
@@ -30,23 +33,56 @@ public sealed partial class PhotoUploader : IPhotoUploader
             if (!exists)
             {
                 LogBucketMissing(_logger, _options.Bucket);
-                throw new InvalidOperationException($"Bucket '{_options.Bucket}' missing.");
+                throw new BucketNotReadyException($"Bucket '{_options.Bucket}' does not exist yet.");
             }
-        }, ct);
+        }, maxAttempts: null, retryBucketMissing: true, ct);
+
         LogBucketReady(_logger, _options.Bucket);
+    }
+
+    public async Task<bool> IsReadyAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            var args = new BucketExistsArgs().WithBucket(_options.Bucket);
+            return await _client.BucketExistsAsync(args, ct);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public async Task UploadAsync(string key, Stream fullRes, Stream lowRes, CancellationToken ct = default)
     {
-        await UploadOneAsync($"{_options.FullPrefix}/{key}", fullRes, ct);
-        await UploadOneAsync($"{_options.LowPrefix}/{key}", lowRes, ct);
+        // Invariant: upload full/ BEFORE low/ so GET /photos never exposes a photo whose full/ file is missing.
+        string fullObjectName = CombinePrefix(_options.FullPrefix, key);
+        string lowObjectName = CombinePrefix(_options.LowPrefix, key);
+
+        await UploadOneAsync(fullObjectName, fullRes, ct);
+        try
+        {
+            await UploadOneAsync(lowObjectName, lowRes, ct);
+        }
+        catch
+        {
+            await TryRemoveObjectAsync(fullObjectName);
+            throw;
+        }
     }
 
     private async Task UploadOneAsync(string objectName, Stream stream, CancellationToken ct)
     {
         LogUploadStarted(_logger, objectName, _options.Bucket);
+        int maxAttempts = Math.Max(1, _options.MaxUploadRetries);
+
         await ExecuteWithRetryAsync(async () =>
         {
+            if (stream.CanSeek)
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+            }
+
             var args = new PutObjectArgs()
                 .WithBucket(_options.Bucket)
                 .WithObject(objectName)
@@ -55,17 +91,37 @@ public sealed partial class PhotoUploader : IPhotoUploader
                 .WithContentType("image/jpeg");
 
             await _client.PutObjectAsync(args, ct);
-        }, ct);
+        }, maxAttempts: maxAttempts, retryBucketMissing: false, ct);
+
         LogUploadCompleted(_logger, objectName, _options.Bucket);
     }
 
-    private async Task ExecuteWithRetryAsync(Func<Task> action, CancellationToken ct)
+    private async Task TryRemoveObjectAsync(string objectName)
     {
-        int delayMs = _options.RetryInitialDelayMs;
+        try
+        {
+            var args = new RemoveObjectArgs()
+                .WithBucket(_options.Bucket)
+                .WithObject(objectName);
+            await _client.RemoveObjectAsync(args, CancellationToken.None);
+            LogRollbackRemoved(_logger, objectName, _options.Bucket);
+        }
+        catch (Exception ex)
+        {
+            LogRollbackFailed(_logger, ex, objectName, _options.Bucket);
+        }
+    }
+
+    private async Task ExecuteWithRetryAsync(Func<Task> action, int? maxAttempts, bool retryBucketMissing, CancellationToken ct)
+    {
+        int initialDelayMs = Math.Max(1, _options.RetryInitialDelayMs);
+        int maxDelayMs = Math.Max(initialDelayMs, _options.RetryMaxDelayMs);
+        int delayMs = initialDelayMs;
         int attempt = 0;
 
         while (true)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 await action();
@@ -73,43 +129,75 @@ public sealed partial class PhotoUploader : IPhotoUploader
                     LogConnectionRestored(_logger, attempt);
                 return;
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested && IsRetriable(ex))
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
+            catch (Exception ex) when (
+                !ct.IsCancellationRequested
+                && IsRetriable(ex, retryBucketMissing, ct)
+                && (maxAttempts is null || attempt + 1 < maxAttempts.Value))
             {
                 attempt++;
                 if (attempt == 1)
                     LogConnectionLost(_logger);
-                LogOperationRetry(_logger, ex, attempt, delayMs);
-                await Task.Delay(delayMs, ct);
 
-                delayMs = Math.Min(delayMs * 2, _options.RetryMaxDelayMs);
+                int jitter = delayMs > 1 ? Random.Shared.Next(0, Math.Min(250, delayMs / 2 + 1)) : 0;
+                int waitMs = delayMs + jitter;
+
+                LogOperationRetry(_logger, ex, attempt, waitMs);
+                await Task.Delay(waitMs, ct);
+
+                delayMs = Math.Min(delayMs * 2, maxDelayMs);
             }
         }
     }
 
-    private static bool IsRetriable(Exception ex)
+    internal static string CombinePrefix(string prefix, string key)
     {
-        if (ex is HttpRequestException || ex is TimeoutException || ex is IOException || ex is InvalidOperationException)
+        string cleanPrefix = (prefix ?? string.Empty).Trim('/');
+        string cleanKey = key.TrimStart('/');
+        return string.IsNullOrEmpty(cleanPrefix) ? cleanKey : $"{cleanPrefix}/{cleanKey}";
+    }
+
+    private static bool IsRetriable(Exception ex, bool retryBucketMissing, CancellationToken ct)
+    {
+        if (retryBucketMissing && ex is BucketNotReadyException)
             return true;
 
-        if (ex is Minio.Exceptions.MinioException)
+        if (ex is HttpRequestException or TimeoutException or IOException)
+            return true;
+
+        // HttpClient raises TaskCanceledException on HTTP timeouts (not caller cancellation)
+        if (ex is TaskCanceledException && !ct.IsCancellationRequested)
+            return true;
+
+        if (ex is MinioException)
         {
-            var name = ex.GetType().Name;
-            if (name == "AuthorizationException" ||
-                name == "InvalidBucketNameException" ||
-                name == "AccessDeniedException")
+            string name = ex.GetType().Name;
+            if (name is "AuthorizationException"
+                or "InvalidBucketNameException"
+                or "InvalidObjectNameException"
+                or "AccessDeniedException")
             {
                 return false;
             }
+
+            if (name == "BucketNotFoundException")
+            {
+                return retryBucketMissing;
+            }
+
             return true;
         }
 
         return false;
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Bucket {Bucket} does not exist yet. Please create it.")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Bucket {Bucket} does not exist yet. Waiting...")]
     private static partial void LogBucketMissing(ILogger logger, string bucket);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "MinIO bucket {Bucket} is ready.")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "S3 bucket {Bucket} is ready.")]
     private static partial void LogBucketReady(ILogger logger, string bucket);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upload started: {ObjectName} -> bucket {Bucket}")]
@@ -118,12 +206,18 @@ public sealed partial class PhotoUploader : IPhotoUploader
     [LoggerMessage(Level = LogLevel.Information, Message = "Upload completed: {ObjectName} -> bucket {Bucket}")]
     private static partial void LogUploadCompleted(ILogger logger, string objectName, string bucket);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "MinIO connection lost.")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "S3 connection lost.")]
     private static partial void LogConnectionLost(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "MinIO operation failed (attempt {Attempt}). Retrying in {DelayMs} ms...")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "S3 operation failed (attempt {Attempt}). Retrying in {DelayMs} ms...")]
     private static partial void LogOperationRetry(ILogger logger, Exception ex, int attempt, int delayMs);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "MinIO connection restored after {Attempt} attempt(s).")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "S3 connection restored after {Attempt} attempt(s).")]
     private static partial void LogConnectionRestored(ILogger logger, int attempt);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rolled back orphaned object {ObjectName} from bucket {Bucket}.")]
+    private static partial void LogRollbackRemoved(ILogger logger, string objectName, string bucket);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Failed to roll back orphaned object {ObjectName} from bucket {Bucket}.")]
+    private static partial void LogRollbackFailed(ILogger logger, Exception ex, string objectName, string bucket);
 }
