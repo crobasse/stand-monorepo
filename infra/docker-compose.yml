@@ -339,12 +339,13 @@ services:
         condition: service_completed_successfully
         required: false
     healthcheck:
-      # TODO(Etape 4): replace with real HTTP /health check once exposed by IngestSvc
-      test: ["CMD-SHELL", "kill -0 1"]
+      test:
+        - CMD-SHELL
+        - "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081 && printf \"GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 15s
     mem_limit: 1g
     cpus: 2.0
     pids_limit: 128
