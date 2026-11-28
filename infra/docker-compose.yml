@@ -337,9 +337,10 @@ services:
       Storage__LowPrefix: low
       Watermark__BottomLeftPath: /watermarks/IONIS.png
       Watermark__BottomRightPath: /watermarks/Ephemere_Logo_Blanc.png
-      Watermark__PaddingX: "${WATERMARK_PADDING_X:-300}"
-      Watermark__PaddingY: "${WATERMARK_PADDING_Y:-100}"
-      Watermark__HeightPx: "${WATERMARK_HEIGHT_PX:-300}"
+      # Tailles relatives, identiques au logiciel Association-Ephemere/watermarker
+      Watermark__ScaleRatio: "${WATERMARK_SCALE_RATIO:-0.09}"
+      Watermark__MarginRatioX: "${WATERMARK_MARGIN_RATIO_X:-0.02}"
+      Watermark__MarginRatioY: "${WATERMARK_MARGIN_RATIO_Y:-0.02}"
     volumes:
       - ./volumes/capture/${STAND_ID:-stand-a}:/data
       - ./watermark:/watermarks:ro
