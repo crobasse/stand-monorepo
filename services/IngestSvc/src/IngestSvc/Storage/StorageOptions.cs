@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Stand.Contracts;
 
 namespace IngestSvc.Storage;
 
@@ -16,13 +17,13 @@ public sealed class StorageOptions
     public bool UseSSL { get; set; }
 
     [Required]
-    public string Bucket { get; set; } = "photostand";
+    public string Bucket { get; set; } = StorageConstants.DefaultBucket;
 
     [Required]
-    public string FullPrefix { get; set; } = "full";
+    public string FullPrefix { get; set; } = StorageConstants.FullPrefix;
 
     [Required]
-    public string LowPrefix { get; set; } = "low";
+    public string LowPrefix { get; set; } = StorageConstants.LowPrefix;
 
     [Range(1, 60000)]
     public int RetryInitialDelayMs { get; set; } = 1000;
