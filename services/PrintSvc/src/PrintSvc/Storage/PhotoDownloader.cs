@@ -3,8 +3,8 @@ using Microsoft.Extensions.Options;
 using Minio;
 using Minio.DataModel.Args;
 using Minio.Exceptions;
-using PrintSvc.Contracts;
 using PrintSvc.Settings;
+using Stand.Contracts;
 
 namespace PrintSvc.Storage;
 
@@ -18,8 +18,8 @@ public sealed class PhotoDownloader(
     private readonly ILogger<PhotoDownloader> _logger = logger;
 
     public async Task<DownloadResult> DownloadAsync(
-        Job job,
-        JobPhoto photo,
+        PrintJobMessage job,
+        PrintJobPhoto photo,
         int maxtries = 3,
         int delay = 1000,
         CancellationToken ct = default)

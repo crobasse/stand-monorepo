@@ -2,9 +2,9 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using PrintSvc.Contracts;
 using PrintSvc.Settings;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace PrintSvc.Publisher;
 
@@ -21,13 +21,13 @@ public sealed class ResultPublisher(
 
     public async Task PublishAsync(
         IChannel channel,
-        Result result,
+        PrintStatusMessage result,
         CancellationToken ct = default,
         string? correlationId = null)
     {
         await EnsureTopologyAsync(channel, ct);
 
-        byte[] body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(result));
+        byte[] body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(result, ContractJsonOptions.Default));
         var properties = new BasicProperties
         {
             Persistent = true,

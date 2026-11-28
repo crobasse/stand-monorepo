@@ -2,12 +2,12 @@ using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
-using PrintSvc.Contracts;
 using PrintSvc.Printer;
 using PrintSvc.Publisher;
 using PrintSvc.Settings;
 using PrintSvc.Storage;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace PrintSvc.tests;
 
@@ -20,7 +20,7 @@ public class WorkerTests
     {
         string message = $"{{\"JobId\":\"{TestJobId}\",\"Photos\":[{{\"PhotoStorageKey\":\"full/photo.jpg\",\"Copies\":2}}],\"StartFromIndex\":0}}";
 
-        Job? job = Worker.DeserializeJob(message);
+        PrintJobMessage? job = Worker.DeserializeJob(message);
 
         Assert.NotNull(job);
         Assert.Equal(TestJobId, job.JobId);
@@ -35,7 +35,7 @@ public class WorkerTests
     [InlineData("{}")]
     public void DeserializeJob_ReturnsNull_OnInvalidJson(string value)
     {
-        Job? job = Worker.DeserializeJob(value);
+        PrintJobMessage? job = Worker.DeserializeJob(value);
 
         Assert.Null(job);
     }
@@ -45,10 +45,10 @@ public class WorkerTests
     [InlineData(2)]
     public void ValidateJob_RejectsOutOfBoundsStartFromIndex(int startFromIndex)
     {
-        var job = new Job
+        var job = new PrintJobMessage
         {
             JobId = TestJobId,
-            Photos = [new JobPhoto { PhotoStorageKey = "full/a.jpg", Copies = 1 }],
+            Photos = [new PrintJobPhoto { PhotoStorageKey = "full/a.jpg", Copies = 1 }],
             StartFromIndex = startFromIndex
         };
 
@@ -61,10 +61,10 @@ public class WorkerTests
     [InlineData(40000)]
     public void ValidateJob_RejectsInvalidCopies(int copies)
     {
-        var job = new Job
+        var job = new PrintJobMessage
         {
             JobId = TestJobId,
-            Photos = [new JobPhoto { PhotoStorageKey = "full/a.jpg", Copies = copies }],
+            Photos = [new PrintJobPhoto { PhotoStorageKey = "full/a.jpg", Copies = copies }],
             StartFromIndex = 0
         };
 
@@ -74,7 +74,7 @@ public class WorkerTests
     [Fact]
     public void ValidateJob_RejectsEmptyPhotos()
     {
-        var job = new Job { JobId = TestJobId, Photos = [], StartFromIndex = 0 };
+        var job = new PrintJobMessage { JobId = TestJobId, Photos = [], StartFromIndex = 0 };
 
         Assert.NotNull(Worker.ValidateJob(job));
     }
@@ -82,9 +82,9 @@ public class WorkerTests
     [Fact]
     public void CreateErrorResult_HasErrorStatus()
     {
-        Result result = Worker.CreateErrorResult(TestJobId, 2, 5, "print failed");
+        PrintStatusMessage result = Worker.CreateErrorResult(TestJobId, 2, 5, "print failed");
 
-        Assert.Equal(PrintStatus.Error, result.Status);
+        Assert.Equal(PrintStatusValues.Error, result.Status);
         Assert.Equal(TestJobId, result.JobId);
         Assert.Equal(2, result.Printed);
         Assert.Equal(5, result.Total);
@@ -98,7 +98,7 @@ public class WorkerTests
         try
         {
             var mockDownloader = CreateSuccessfulDownloader(tempDir);
-            var published = new List<Result>();
+            var published = new List<PrintStatusMessage>();
             var mockPublisher = CreateCapturingPublisher(published);
             var mockDispatcher = new Mock<IPrintDispatcher>();
             mockDispatcher
@@ -106,14 +106,14 @@ public class WorkerTests
                 .Returns("doc-1");
 
             var worker = CreateWorker(mockDownloader.Object, mockPublisher.Object, mockDispatcher.Object, tempDir);
-            var job = new Job
+            var job = new PrintJobMessage
             {
                 JobId = TestJobId,
                 Photos =
                 [
-                    new JobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
-                    new JobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 2 },
-                    new JobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
+                    new PrintJobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 2 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
                 ],
                 StartFromIndex = 0
             };
@@ -121,11 +121,11 @@ public class WorkerTests
             await worker.ProcessPhotosAsync(job, new Mock<IChannel>().Object);
 
             Assert.Equal(5, published.Count);
-            Assert.Equal((PrintStatus.Printing, 0, 3), (published[0].Status, published[0].Printed, published[0].Total));
-            Assert.Equal((PrintStatus.Printing, 1, 3), (published[1].Status, published[1].Printed, published[1].Total));
-            Assert.Equal((PrintStatus.Printing, 2, 3), (published[2].Status, published[2].Printed, published[2].Total));
-            Assert.Equal((PrintStatus.Printing, 3, 3), (published[3].Status, published[3].Printed, published[3].Total));
-            Assert.Equal((PrintStatus.Done, 3, 3), (published[4].Status, published[4].Printed, published[4].Total));
+            Assert.Equal((PrintStatusValues.Printing, 0, 3), (published[0].Status, published[0].Printed, published[0].Total));
+            Assert.Equal((PrintStatusValues.Printing, 1, 3), (published[1].Status, published[1].Printed, published[1].Total));
+            Assert.Equal((PrintStatusValues.Printing, 2, 3), (published[2].Status, published[2].Printed, published[2].Total));
+            Assert.Equal((PrintStatusValues.Printing, 3, 3), (published[3].Status, published[3].Printed, published[3].Total));
+            Assert.Equal((PrintStatusValues.Done, 3, 3), (published[4].Status, published[4].Printed, published[4].Total));
             Assert.Empty(Directory.EnumerateFiles(tempDir));
         }
         finally
@@ -143,8 +143,8 @@ public class WorkerTests
             int downloadCalls = 0;
             var mockDownloader = new Mock<IPhotoDownloader>();
             mockDownloader
-                .Setup(d => d.DownloadAsync(It.IsAny<Job>(), It.IsAny<JobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync((Job j, JobPhoto p, int _, int _, CancellationToken _) =>
+                .Setup(d => d.DownloadAsync(It.IsAny<PrintJobMessage>(), It.IsAny<PrintJobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((PrintJobMessage j, PrintJobPhoto p, int _, int _, CancellationToken _) =>
                 {
                     downloadCalls++;
                     if (downloadCalls == 2)
@@ -155,7 +155,7 @@ public class WorkerTests
                     return new DownloadResult(true, FilePath: path);
                 });
 
-            var published = new List<Result>();
+            var published = new List<PrintStatusMessage>();
             var mockPublisher = CreateCapturingPublisher(published);
             var mockDispatcher = new Mock<IPrintDispatcher>();
             mockDispatcher
@@ -163,14 +163,14 @@ public class WorkerTests
                 .Returns("doc-1");
 
             var worker = CreateWorker(mockDownloader.Object, mockPublisher.Object, mockDispatcher.Object, tempDir);
-            var job = new Job
+            var job = new PrintJobMessage
             {
                 JobId = TestJobId,
                 Photos =
                 [
-                    new JobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
-                    new JobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 1 },
-                    new JobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
+                    new PrintJobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 1 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
                 ],
                 StartFromIndex = 0
             };
@@ -180,11 +180,11 @@ public class WorkerTests
             // Photo 3 must NEVER be downloaded or printed after Photo 2 fails
             Assert.Equal(2, downloadCalls);
             Assert.Equal(3, published.Count);
-            Assert.Equal((PrintStatus.Printing, 0), (published[0].Status, published[0].Printed));
-            Assert.Equal((PrintStatus.Printing, 1), (published[1].Status, published[1].Printed));
-            Assert.Equal((PrintStatus.Error, 1), (published[2].Status, published[2].Printed));
+            Assert.Equal((PrintStatusValues.Printing, 0), (published[0].Status, published[0].Printed));
+            Assert.Equal((PrintStatusValues.Printing, 1), (published[1].Status, published[1].Printed));
+            Assert.Equal((PrintStatusValues.Error, 1), (published[2].Status, published[2].Printed));
             Assert.Equal("download failed", published[2].Error);
-            Assert.DoesNotContain(published, r => r.Status == PrintStatus.Done);
+            Assert.DoesNotContain(published, r => r.Status == PrintStatusValues.Done);
         }
         finally
         {
@@ -199,7 +199,7 @@ public class WorkerTests
         try
         {
             var mockDownloader = CreateSuccessfulDownloader(tempDir);
-            var published = new List<Result>();
+            var published = new List<PrintStatusMessage>();
             var mockPublisher = CreateCapturingPublisher(published);
 
             int printCalls = 0;
@@ -215,14 +215,14 @@ public class WorkerTests
                 });
 
             var worker = CreateWorker(mockDownloader.Object, mockPublisher.Object, mockDispatcher.Object, tempDir);
-            var job = new Job
+            var job = new PrintJobMessage
             {
                 JobId = TestJobId,
                 Photos =
                 [
-                    new JobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
-                    new JobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 1 },
-                    new JobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
+                    new PrintJobPhoto { PhotoStorageKey = "full/p1.jpg", Copies = 1 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p2.jpg", Copies = 1 },
+                    new PrintJobPhoto { PhotoStorageKey = "full/p3.jpg", Copies = 1 }
                 ],
                 StartFromIndex = 0
             };
@@ -230,10 +230,10 @@ public class WorkerTests
             await worker.ProcessPhotosAsync(job, new Mock<IChannel>().Object);
 
             Assert.Equal(2, printCalls);
-            Assert.Equal(PrintStatus.Error, published[^1].Status);
+            Assert.Equal(PrintStatusValues.Error, published[^1].Status);
             Assert.Equal(1, published[^1].Printed);
             Assert.Equal("Printer paper jam", published[^1].Error);
-            Assert.DoesNotContain(published, r => r.Status == PrintStatus.Done);
+            Assert.DoesNotContain(published, r => r.Status == PrintStatusValues.Done);
             Assert.Empty(Directory.EnumerateFiles(tempDir));
         }
         finally
@@ -246,16 +246,16 @@ public class WorkerTests
     public async Task ProcessPhotosAsync_WhenStartFromIndexEqualsCount_PublishesDoneOnly()
     {
         var mockDownloader = new Mock<IPhotoDownloader>();
-        var published = new List<Result>();
+        var published = new List<PrintStatusMessage>();
         var mockPublisher = CreateCapturingPublisher(published);
 
         var worker = CreateWorker(mockDownloader.Object, mockPublisher.Object, new Mock<IPrintDispatcher>().Object);
-        var job = new Job { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/photo.jpg", Copies = 1 }], StartFromIndex = 1 };
+        var job = new PrintJobMessage { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/photo.jpg", Copies = 1 }], StartFromIndex = 1 };
 
         await worker.ProcessPhotosAsync(job, new Mock<IChannel>().Object);
 
         Assert.Single(published);
-        Assert.Equal(PrintStatus.Done, published[0].Status);
+        Assert.Equal(PrintStatusValues.Done, published[0].Status);
         Assert.Equal(1, published[0].Printed);
         Assert.Equal(1, published[0].Total);
     }
@@ -272,8 +272,8 @@ public class WorkerTests
             var mockDownloader = CreateSuccessfulDownloader(tempDir);
             var mockPublisher = new Mock<IResultPublisher>();
             mockPublisher
-                .Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<Result>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
-                .Callback<IChannel, Result, CancellationToken, string?>((_, r, _, corr) =>
+                .Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<PrintStatusMessage>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+                .Callback<IChannel, PrintStatusMessage, CancellationToken, string?>((_, r, _, corr) =>
                 {
                     events.Add($"publish:{r.Status}");
                     observedCorrelationId = corr;
@@ -314,8 +314,8 @@ public class WorkerTests
         using var cts = new CancellationTokenSource();
         var mockDownloader = new Mock<IPhotoDownloader>();
         mockDownloader
-            .Setup(d => d.DownloadAsync(It.IsAny<Job>(), It.IsAny<JobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .Returns<Job, JobPhoto, int, int, CancellationToken>((_, _, _, _, token) =>
+            .Setup(d => d.DownloadAsync(It.IsAny<PrintJobMessage>(), It.IsAny<PrintJobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns<PrintJobMessage, PrintJobPhoto, int, int, CancellationToken>((_, _, _, _, token) =>
             {
                 cts.Cancel();
                 token.ThrowIfCancellationRequested();
@@ -324,7 +324,7 @@ public class WorkerTests
 
         var mockPublisher = new Mock<IResultPublisher>();
         mockPublisher
-            .Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<Result>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<PrintStatusMessage>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
             .Returns(Task.CompletedTask);
 
         var consumeChannel = new Mock<IChannel>();
@@ -345,7 +345,7 @@ public class WorkerTests
     [Fact]
     public async Task HandleDeliveryAsync_WhenJobInvalid_PublishesErrorAndRejectsWithoutRequeue()
     {
-        var published = new List<Result>();
+        var published = new List<PrintStatusMessage>();
         var mockPublisher = CreateCapturingPublisher(published);
         var consumeChannel = new Mock<IChannel>();
         consumeChannel
@@ -359,7 +359,7 @@ public class WorkerTests
         await worker.HandleDeliveryAsync(consumeChannel.Object, new Mock<IChannel>().Object, 9, payload, "corr-err", CancellationToken.None);
 
         Assert.Single(published);
-        Assert.Equal(PrintStatus.Error, published[0].Status);
+        Assert.Equal(PrintStatusValues.Error, published[0].Status);
         consumeChannel.Verify(c => c.BasicRejectAsync(9, false, It.IsAny<CancellationToken>()), Times.Once);
         consumeChannel.Verify(c => c.BasicAckAsync(It.IsAny<ulong>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -367,8 +367,8 @@ public class WorkerTests
     private static Mock<IPhotoDownloader> CreateSuccessfulDownloader(string tempDir)
     {
         var mock = new Mock<IPhotoDownloader>();
-        mock.Setup(d => d.DownloadAsync(It.IsAny<Job>(), It.IsAny<JobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Job j, JobPhoto p, int _, int _, CancellationToken _) =>
+        mock.Setup(d => d.DownloadAsync(It.IsAny<PrintJobMessage>(), It.IsAny<PrintJobPhoto>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((PrintJobMessage j, PrintJobPhoto p, int _, int _, CancellationToken _) =>
             {
                 string path = Path.Combine(tempDir, $"{j.JobId:N}_{Path.GetFileName(p.PhotoStorageKey)}");
                 File.WriteAllBytes(path, [0xFF, 0xD8, 0xFF, 0xE0]);
@@ -377,11 +377,11 @@ public class WorkerTests
         return mock;
     }
 
-    private static Mock<IResultPublisher> CreateCapturingPublisher(List<Result> published)
+    private static Mock<IResultPublisher> CreateCapturingPublisher(List<PrintStatusMessage> published)
     {
         var mock = new Mock<IResultPublisher>();
-        mock.Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<Result>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
-            .Callback<IChannel, Result, CancellationToken, string?>((_, r, _, _) => published.Add(r))
+        mock.Setup(p => p.PublishAsync(It.IsAny<IChannel>(), It.IsAny<PrintStatusMessage>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .Callback<IChannel, PrintStatusMessage, CancellationToken, string?>((_, r, _, _) => published.Add(r))
             .Returns(Task.CompletedTask);
         return mock;
     }

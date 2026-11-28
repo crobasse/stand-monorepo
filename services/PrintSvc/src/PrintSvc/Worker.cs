@@ -1,23 +1,18 @@
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
-using PrintSvc.Contracts;
 using PrintSvc.Printer;
 using PrintSvc.Publisher;
 using PrintSvc.Settings;
 using PrintSvc.Storage;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Stand.Contracts;
 
 namespace PrintSvc;
 
 public class Worker : BackgroundService
 {
-    private static readonly JsonSerializerOptions JobJsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
-
     private readonly BrokerSettings _broker;
     private readonly StorageSettings _storage;
     private readonly PrintingSettings _printing;
@@ -54,11 +49,11 @@ public class Worker : BackgroundService
         _printQueueTracker = printQueueTracker;
     }
 
-    internal static Job? DeserializeJob(string message, ILogger<Worker>? logger = null)
+    internal static PrintJobMessage? DeserializeJob(string message, ILogger<Worker>? logger = null)
     {
         try
         {
-            return JsonSerializer.Deserialize<Job>(message, JobJsonOptions);
+            return JsonSerializer.Deserialize<PrintJobMessage>(message, ContractJsonOptions.Default);
         }
         catch (Exception ex)
         {
@@ -324,7 +319,7 @@ public class Worker : BackgroundService
             string message = Encoding.UTF8.GetString(body.Span);
             _logger.LogDebug("Received broker message ({Bytes} bytes).", body.Length);
 
-            Job? job = DeserializeJob(message, _logger);
+            PrintJobMessage? job = DeserializeJob(message, _logger);
             if (job == null)
             {
                 _logger.LogError("Rejecting message {DeliveryTag}: failed to deserialize job.", deliveryTag);
@@ -390,7 +385,7 @@ public class Worker : BackgroundService
         }
     }
 
-    internal static string? ValidateJob(Job job)
+    internal static string? ValidateJob(PrintJobMessage job)
     {
         if (job.Photos is null || job.Photos.Count == 0)
         {
@@ -404,7 +399,7 @@ public class Worker : BackgroundService
 
         for (int i = 0; i < job.Photos.Count; i++)
         {
-            JobPhoto photo = job.Photos[i];
+            PrintJobPhoto photo = job.Photos[i];
             if (photo is null || string.IsNullOrWhiteSpace(photo.PhotoStorageKey))
             {
                 return $"Photo at index {i} has an empty PhotoStorageKey.";
@@ -420,7 +415,7 @@ public class Worker : BackgroundService
     }
 
     internal async Task ProcessPhotosAsync(
-        Job job,
+        PrintJobMessage job,
         IChannel publishChannel,
         CancellationToken ct = default,
         string? correlationId = null)
@@ -438,10 +433,10 @@ public class Worker : BackgroundService
         {
             await _publisher.PublishAsync(
                 publishChannel,
-                new Result
+                new PrintStatusMessage
                 {
                     JobId = job.JobId,
-                    Status = PrintStatus.Printing,
+                    Status = PrintStatusValues.Printing,
                     Printed = printed,
                     Total = total
                 },
@@ -449,7 +444,7 @@ public class Worker : BackgroundService
                 correlationId);
         }
 
-        foreach (JobPhoto photo in job.Photos.Skip(job.StartFromIndex))
+        foreach (PrintJobPhoto photo in job.Photos.Skip(job.StartFromIndex))
         {
             ct.ThrowIfCancellationRequested();
 
@@ -477,10 +472,10 @@ public class Worker : BackgroundService
 
                 await _publisher.PublishAsync(
                     publishChannel,
-                    new Result
+                    new PrintStatusMessage
                     {
                         JobId = job.JobId,
-                        Status = PrintStatus.Printing,
+                        Status = PrintStatusValues.Printing,
                         Printed = printed,
                         Total = total
                     },
@@ -522,10 +517,10 @@ public class Worker : BackgroundService
 
         await _publisher.PublishAsync(
             publishChannel,
-            new Result
+            new PrintStatusMessage
             {
                 JobId = job.JobId,
-                Status = PrintStatus.Done,
+                Status = PrintStatusValues.Done,
                 Printed = printed,
                 Total = total
             },
@@ -535,17 +530,17 @@ public class Worker : BackgroundService
         _logger.LogInformation("Job {JobId} completed ({Printed}/{Total} photos printed).", job.JobId, printed, total);
     }
 
-    internal static Result CreateErrorResult(Guid jobId, int printed, int total, string error) =>
+    internal static PrintStatusMessage CreateErrorResult(Guid jobId, int printed, int total, string error) =>
         new()
         {
             JobId = jobId,
-            Status = PrintStatus.Error,
+            Status = PrintStatusValues.Error,
             Printed = printed,
             Total = total,
             Error = error
         };
 
-    private async Task SendDownloadedPhotoToPrinterAsync(Guid jobId, JobPhoto photo, string downloadedPhotoPath, CancellationToken ct)
+    private async Task SendDownloadedPhotoToPrinterAsync(Guid jobId, PrintJobPhoto photo, string downloadedPhotoPath, CancellationToken ct)
     {
         _logger.LogInformation(
             "Sending photo {Key} (copies={Copies}) for job {JobId} to printer '{Printer}'.",

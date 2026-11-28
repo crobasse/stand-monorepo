@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Stand.Contracts;
 
 namespace PrintSvc.Settings;
 
@@ -16,13 +17,13 @@ public class BrokerSettings
     [Required]
     public string Password { get; set; } = string.Empty;
 
-    public string Exchange { get; set; } = "photostand";
+    public string Exchange { get; set; } = MessagingConstants.ExchangeName;
 
     [Required]
-    public string JobsQueue { get; set; } = "print.jobs";
+    public string JobsQueue { get; set; } = MessagingConstants.PrintJobsQueue;
 
     [Required]
-    public string ResultsQueue { get; set; } = "print.status";
+    public string ResultsQueue { get; set; } = MessagingConstants.PrintStatusQueue;
 
     [Range(1, 100)]
     public ushort PrefetchCount { get; set; } = 1;

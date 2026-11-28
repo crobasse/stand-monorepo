@@ -6,9 +6,9 @@ using Minio.DataModel;
 using Minio.DataModel.Args;
 using Minio.Exceptions;
 using Moq;
-using PrintSvc.Contracts;
 using PrintSvc.Settings;
 using PrintSvc.Storage;
+using Stand.Contracts;
 
 namespace PrintSvc.tests.Storage;
 
@@ -61,7 +61,7 @@ public sealed class PhotoDownloaderTests : IDisposable
         SetupDownloadWritesBytes(mock, expectedPath, ValidJpegBytes);
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0]);
 
@@ -88,7 +88,7 @@ public sealed class PhotoDownloaderTests : IDisposable
             });
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0], maxtries: 3, delay: 0);
 
@@ -104,7 +104,7 @@ public sealed class PhotoDownloaderTests : IDisposable
             .ThrowsAsync(new ObjectNotFoundException("full/missing.jpg", "not found"));
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/missing.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/missing.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0], maxtries: 3, delay: 0);
 
@@ -121,7 +121,7 @@ public sealed class PhotoDownloaderTests : IDisposable
             .ThrowsAsync(new MinioException("storage outage"));
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/image.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0], maxtries: 3, delay: 0);
 
@@ -140,7 +140,7 @@ public sealed class PhotoDownloaderTests : IDisposable
         SetupDownloadWritesBytes(mock, expectedPath, [0x89, 0x50, 0x4E, 0x47]); // PNG bytes disguised as .jpg
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/fake.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/fake.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0], maxtries: 3, delay: 0);
 
@@ -163,7 +163,7 @@ public sealed class PhotoDownloaderTests : IDisposable
         SetupDownloadWritesBytes(mock, expectedPath, oversized);
 
         var downloader = CreateDownloader(mock.Object, maxBytes: 1024);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = "full/huge.jpg", Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = "full/huge.jpg", Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0]);
 
@@ -184,7 +184,7 @@ public sealed class PhotoDownloaderTests : IDisposable
     {
         var mock = new Mock<IMinioClient>();
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = storageKey, Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = storageKey, Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0]);
 
@@ -206,7 +206,7 @@ public sealed class PhotoDownloaderTests : IDisposable
         SetupDownloadWritesBytes(mock, expectedPath, ValidJpegBytes);
 
         var downloader = CreateDownloader(mock.Object);
-        Job job = new() { JobId = TestJobId, Photos = [new JobPhoto { PhotoStorageKey = storageKey, Copies = 1 }], StartFromIndex = 0 };
+        PrintJobMessage job = new() { JobId = TestJobId, Photos = [new PrintJobPhoto { PhotoStorageKey = storageKey, Copies = 1 }], StartFromIndex = 0 };
 
         DownloadResult res = await downloader.DownloadAsync(job, job.Photos[0]);
 

@@ -1,5 +1,5 @@
 using System.Text.Json;
-using PrintSvc.Contracts;
+using Stand.Contracts;
 
 namespace PrintSvc.tests.Contracts;
 
@@ -10,16 +10,16 @@ public class ResultTests
     [Fact]
     public void Result_Serializes_NewSchema()
     {
-        var result = new Result
+        var result = new PrintStatusMessage
         {
             JobId = TestJobId,
-            Status = "error",
+            Status = PrintStatusValues.Error,
             Printed = 0,
             Total = 2,
             Error = "download failed"
         };
 
-        string json = JsonSerializer.Serialize(result);
+        string json = JsonSerializer.Serialize(result, ContractJsonOptions.Default);
 
         Assert.Contains("\"jobId\":", json);
         Assert.Contains("\"status\":\"error\"", json);

@@ -1,10 +1,10 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
-using PrintSvc.Contracts;
 using PrintSvc.Publisher;
 using PrintSvc.Settings;
 using RabbitMQ.Client;
+using Stand.Contracts;
 
 namespace PrintSvc.tests.Publisher;
 
@@ -34,7 +34,7 @@ public class ResultPublisherTests
             Options.Create(new BrokerSettings { Exchange = "photostand", ResultsQueue = "print.status" }),
             NullLogger<ResultPublisher>.Instance);
 
-        var result = new Result { JobId = TestJobId, Status = PrintStatus.Done, Printed = 2, Total = 2 };
+        var result = new PrintStatusMessage { JobId = TestJobId, Status = PrintStatusValues.Done, Printed = 2, Total = 2 };
 
         await publisher.PublishAsync(channel.Object, result, CancellationToken.None, "corr-42");
 
@@ -58,7 +58,7 @@ public class ResultPublisherTests
             Options.Create(new BrokerSettings { Exchange = "photostand", ResultsQueue = "print.status" }),
             NullLogger<ResultPublisher>.Instance);
 
-        var result = new Result { JobId = TestJobId, Status = PrintStatus.Printing, Printed = 1, Total = 2 };
+        var result = new PrintStatusMessage { JobId = TestJobId, Status = PrintStatusValues.Printing, Printed = 1, Total = 2 };
 
         await publisher.PublishAsync(channel1.Object, result);
         await publisher.PublishAsync(channel1.Object, result);

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using Stand.Contracts;
 
 namespace PrintSvc.Settings;
 
@@ -21,7 +22,7 @@ public sealed class StorageSettings
     public string SecretKey { get; set; } = string.Empty;
 
     [Required]
-    public string Bucket { get; set; } = "photostand";
+    public string Bucket { get; set; } = StorageConstants.DefaultBucket;
 
     public string TempDirectory { get; set; } = "./tmp/";
 
