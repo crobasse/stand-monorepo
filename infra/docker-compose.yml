@@ -338,8 +338,9 @@ services:
       Storage__Bucket: "${S3_BUCKET:-photostand}"
       Storage__FullPrefix: full
       Storage__LowPrefix: low
-      Watermark__BottomLeftPath: /watermarks/IONIS.png
-      Watermark__BottomRightPath: /watermarks/Ephemere_Logo_Blanc.png
+      # Chemins des logos dans /watermarks (laisser vide dans .env pour désactiver un logo)
+      Watermark__BottomLeftPath: "${WATERMARK_BOTTOM_LEFT_PATH-/watermarks/IONIS.png}"
+      Watermark__BottomRightPath: "${WATERMARK_BOTTOM_RIGHT_PATH-/watermarks/Ephemere_Logo_Blanc.png}"
       # Tailles relatives, identiques au logiciel Association-Ephemere/watermarker
       Watermark__ScaleRatio: "${WATERMARK_SCALE_RATIO:-0.09}"
       Watermark__MarginRatioX: "${WATERMARK_MARGIN_RATIO_X:-0.02}"
