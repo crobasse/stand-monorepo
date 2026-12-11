@@ -174,3 +174,41 @@ export async function fetchPhotosCompat(
 
   return data;
 }
+
+export interface ClearPhotosResponse {
+  deletedObjects: number;
+}
+
+export interface ClearPendingJobsResponse {
+  deletedJobs: number;
+  purgedMessages: number;
+}
+
+export interface ResetStandResponse {
+  deletedObjects: number;
+  deletedJobs: number;
+  purgedMessages: number;
+}
+
+export async function clearS3Bucket(): Promise<ClearPhotosResponse> {
+  const { data } = await api.delete<ClearPhotosResponse>("/photos", {
+    timeout: 60_000,
+  });
+  return data;
+}
+
+export async function clearPendingJobs(): Promise<ClearPendingJobsResponse> {
+  const { data } = await api.delete<ClearPendingJobsResponse>("/jobs/pending", {
+    timeout: 30_000,
+  });
+  return data;
+}
+
+export async function resetStand(): Promise<ResetStandResponse> {
+  const { data } = await api.post<ResetStandResponse>(
+    "/admin/reset",
+    undefined,
+    { timeout: 60_000 },
+  );
+  return data;
+}
