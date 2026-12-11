@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using System.Threading.Channels;
 using JobSvc.Consumers;
@@ -5,6 +6,7 @@ using JobSvc.Data;
 using JobSvc.Listeners;
 using JobSvc.Models;
 using JobSvc.Validation;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
@@ -477,6 +479,7 @@ app.MapPatch("/jobs/{jobId:guid}/archive", async (Guid jobId, JobDbContext db, C
 app.MapGet("/photos", async (
     [FromQuery] int? limit,
     [FromQuery] int? offset,
+    [FromQuery] string? quality,
     IBucketOperations bucket,
     IObjectOperations objects,
     IOptions<MinioOptions> minioOptions,
@@ -487,11 +490,25 @@ app.MapGet("/photos", async (
     var effectiveLimit = Math.Clamp(limit is null or <= 0 ? 50 : limit.Value, 1, MaxPageLimit);
     var effectiveOffset = offset is null or < 0 ? 0 : offset.Value;
 
+    string prefix;
+    if (string.IsNullOrWhiteSpace(quality) || string.Equals(quality, StorageConstants.LowPrefix, StringComparison.OrdinalIgnoreCase))
+    {
+        prefix = StorageConstants.LowPrefixWithSlash;
+    }
+    else if (string.Equals(quality, StorageConstants.FullPrefix, StringComparison.OrdinalIgnoreCase))
+    {
+        prefix = StorageConstants.FullPrefixWithSlash;
+    }
+    else
+    {
+        return Results.BadRequest("Invalid quality parameter. Allowed values are 'low' and 'full'.");
+    }
+
     try
     {
         var listArgs = new ListObjectsArgs()
             .WithBucket(opts.Bucket)
-            .WithPrefix(StorageConstants.LowPrefixWithSlash)
+            .WithPrefix(prefix)
             .WithRecursive(true);
 
         var allItems = new List<(string Key, DateTime? LastModified)>();
@@ -530,6 +547,104 @@ app.MapGet("/photos", async (
             detail: "Unable to list photos from object storage.",
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
+});
+
+// Streams all full-resolution photos from S3/RustFS (full/) directly into a ZIP archive
+// without buffering the full archive in memory or on disk.
+app.MapGet("/photos/export", async (
+    HttpContext httpContext,
+    IBucketOperations bucket,
+    IMinioClient minio,
+    IOptions<MinioOptions> minioOptions,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    var opts = minioOptions.Value;
+
+    List<string> keys;
+    try
+    {
+        var listArgs = new ListObjectsArgs()
+            .WithBucket(opts.Bucket)
+            .WithPrefix(StorageConstants.FullPrefixWithSlash)
+            .WithRecursive(true);
+
+        keys = [];
+        await foreach (var item in bucket.ListObjectsEnumAsync(listArgs, ct))
+        {
+            if (!item.IsDir && !string.IsNullOrWhiteSpace(item.Key))
+                keys.Add(item.Key);
+        }
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        logger.LogError(ex, "Failed to list full-resolution photos for ZIP export.");
+        return Results.Problem(
+            title: "Storage unavailable",
+            detail: "Unable to list full-resolution photos from object storage.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    keys.Sort(StringComparer.Ordinal);
+
+    // ZipArchive in .NET 8 performs synchronous writes for ZIP headers/descriptors.
+    var syncIoFeature = httpContext.Features.Get<IHttpBodyControlFeature>();
+    if (syncIoFeature is not null)
+        syncIoFeature.AllowSynchronousIO = true;
+
+    var fileName = $"photostand-full-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.zip";
+    var response = httpContext.Response;
+    response.StatusCode = StatusCodes.Status200OK;
+    response.ContentType = "application/zip";
+    response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    response.Headers.CacheControl = "no-store";
+    response.Headers["X-Accel-Buffering"] = "no";
+
+    try
+    {
+        using (var archive = new ZipArchive(response.Body, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var key in keys)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var entryName = key.StartsWith(StorageConstants.FullPrefixWithSlash, StringComparison.Ordinal)
+                    ? key[StorageConstants.FullPrefixWithSlash.Length..]
+                    : key;
+                entryName = entryName.TrimStart('/');
+                if (string.IsNullOrWhiteSpace(entryName) || entryName.Contains("..", StringComparison.Ordinal))
+                    continue;
+
+                // JPEGs are already compressed; NoCompression streams at wire speed with minimal CPU/RAM.
+                var entry = archive.CreateEntry(entryName, CompressionLevel.NoCompression);
+                await using var entryStream = entry.Open();
+
+                var getArgs = new GetObjectArgs()
+                    .WithBucket(opts.Bucket)
+                    .WithObject(key)
+                    .WithCallbackStream(async (sourceStream, token) =>
+                    {
+                        await sourceStream.CopyToAsync(entryStream, token);
+                    });
+
+                await minio.GetObjectAsync(getArgs, ct);
+                await entryStream.FlushAsync(ct);
+            }
+        }
+
+        await response.Body.FlushAsync(ct);
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
+        logger.LogInformation("Full photos ZIP export cancelled by client.");
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Error while streaming full photos ZIP export; aborting response.");
+        httpContext.Abort();
+    }
+
+    return Results.Empty;
 });
 
 var sseOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

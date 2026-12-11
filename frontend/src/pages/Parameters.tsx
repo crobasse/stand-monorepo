@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Download } from "lucide-react";
 import { toast } from "sonner";
 import { useTicket } from "@/context/ticket/TicketProvider";
+import { getPhotosExportUrl } from "@/lib/axios";
 
 export default function Parameters() {
   const { ticketNumber, setTicketNumber, maxTicketNumber, setMaxTicketNumber } =
@@ -128,6 +130,26 @@ export default function Parameters() {
           {saved ? "Enregistré" : "Enregistrer"}
         </button>
       </form>
+
+      <section className="mt-6 border border-border rounded-xl p-5 gap-3 flex flex-col w-full items-start text-left">
+        <div className="flex flex-col gap-1">
+          <h2 className="text-sm font-medium text-foreground">
+            Export des photos haute qualité
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            Télécharge une archive ZIP contenant l&apos;ensemble du dossier{" "}
+            <code className="font-mono">full/</code> stocké sur le stand.
+          </p>
+        </div>
+        <a
+          href={getPhotosExportUrl()}
+          download
+          className="inline-flex items-center justify-center gap-2 px-4 py-2 w-full rounded-lg text-sm font-medium border border-border bg-secondary text-secondary-foreground hover:bg-secondary/80 transition-colors"
+        >
+          <Download size={16} />
+          <span>Télécharger le ZIP (haute qualité)</span>
+        </a>
+      </section>
     </main>
   );
 }

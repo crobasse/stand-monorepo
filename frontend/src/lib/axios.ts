@@ -42,6 +42,10 @@ export function getApiBaseUrl(): string {
   return raw.replace(/\/+$/, "");
 }
 
+export function getPhotosExportUrl(): string {
+  return `${getApiBaseUrl()}/photos/export`;
+}
+
 export function getNumberEnv(
   key: string,
   fallback: number,

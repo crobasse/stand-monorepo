@@ -6,6 +6,7 @@ import {
   getApiBaseUrl,
   getEnv,
   getNumberEnv,
+  getPhotosExportUrl,
 } from "./axios";
 
 describe("axios utilities & env resolution", () => {
@@ -27,9 +28,14 @@ describe("axios utilities & env resolution", () => {
   it("normalizes empty or root slash base URL to empty string", () => {
     window.__env__ = { VITE_JOB_SERVICE_URL: "/" };
     expect(getApiBaseUrl()).toBe("");
+    expect(getPhotosExportUrl()).toBe("/photos/export");
 
     window.__env__ = { VITE_JOB_SERVICE_URL: "http://192.168.1.50:8080///" };
     expect(getApiBaseUrl()).toBe("http://192.168.1.50:8080");
+    expect(getPhotosExportUrl()).toBe("http://192.168.1.50:8080/photos/export");
+
+    window.__env__ = { VITE_JOB_SERVICE_URL: "/api/" };
+    expect(getPhotosExportUrl()).toBe("/api/photos/export");
   });
 
   it("falls back when numeric runtime env is invalid or below minimum", () => {

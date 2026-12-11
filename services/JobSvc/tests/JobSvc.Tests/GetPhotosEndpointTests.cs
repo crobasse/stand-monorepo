@@ -1,5 +1,8 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
+using System.Text;
 using JobSvc.Data;
 using JobSvc.Models;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -28,7 +31,9 @@ public class GetPhotosEndpointTests : IDisposable
     private WebApplicationFactory<Program> CreateFactory(
         IEnumerable<Item>? minioItems = null,
         string presignedUrlBase = "https://minio.example.com",
-        bool failStorage = false)
+        bool failStorage = false,
+        Dictionary<string, byte[]>? objectPayloads = null,
+        Action<ListObjectsArgs>? onListObjects = null)
     {
         var items = (minioItems ?? []).ToList();
 
@@ -43,13 +48,39 @@ public class GetPhotosEndpointTests : IDisposable
         {
             bucketMock
                 .Setup(b => b.ListObjectsEnumAsync(It.IsAny<ListObjectsArgs>(), It.IsAny<CancellationToken>()))
-                .Returns(AsyncEnumerable(items));
+                .Returns((ListObjectsArgs args, CancellationToken _) =>
+                {
+                    onListObjects?.Invoke(args);
+                    return AsyncEnumerable(items);
+                });
         }
 
         var objectsMock = new Mock<IObjectOperations>();
         objectsMock
             .Setup(o => o.PresignedGetObjectAsync(It.IsAny<PresignedGetObjectArgs>()))
             .ReturnsAsync($"{presignedUrlBase}/photo.jpg");
+
+        var minioMock = new Mock<IMinioClient>();
+        if (objectPayloads is not null)
+        {
+            minioMock
+                .Setup(m => m.GetObjectAsync(It.IsAny<GetObjectArgs>(), It.IsAny<CancellationToken>()))
+                .Returns(async (GetObjectArgs args, CancellationToken ct) =>
+                {
+                    var key = (string?)typeof(GetObjectArgs)
+                        .GetProperty("ObjectName", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                        ?.GetValue(args);
+                    var cb = (Func<Stream, CancellationToken, Task>?)typeof(GetObjectArgs)
+                        .GetProperty("CallBack", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                        ?.GetValue(args);
+                    if (key is not null && cb is not null && objectPayloads.TryGetValue(key, out var bytes))
+                    {
+                        using var ms = new MemoryStream(bytes, writable: false);
+                        await cb(ms, ct);
+                    }
+                    return default!;
+                });
+        }
 
         var channelMock = new Mock<IChannel>();
         channelMock
@@ -106,7 +137,7 @@ public class GetPhotosEndpointTests : IDisposable
                 services.Remove(services.Single(d => d.ServiceType == typeof(IObjectOperations)));
                 services.AddSingleton<IBucketOperations>(_ => bucketMock.Object);
                 services.AddSingleton<IObjectOperations>(_ => objectsMock.Object);
-                services.AddSingleton<IMinioClient>(_ => Mock.Of<IMinioClient>());
+                services.AddSingleton<IMinioClient>(_ => minioMock.Object);
             });
         });
 
@@ -243,6 +274,115 @@ public class GetPhotosEndpointTests : IDisposable
         var factory = CreateFactory(failStorage: true);
 
         var response = await factory.CreateClient().GetAsync("/photos");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetPhotos_QualityFull_ListsFullPrefix()
+    {
+        string? capturedPrefix = null;
+        var factory = CreateFactory(
+            [MakeItem("full/a.jpg")],
+            onListObjects: args =>
+            {
+                capturedPrefix = (string?)typeof(ListObjectsArgs)
+                    .GetProperty("Prefix", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                    ?.GetValue(args);
+            });
+
+        var response = await factory.CreateClient().GetAsync("/photos?limit=1&quality=full");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("full/", capturedPrefix);
+        var body = await response.Content.ReadFromJsonAsync<PhotoListResponse>();
+        Assert.NotNull(body);
+        var photo = Assert.Single(body.Photos);
+        Assert.Equal("full/a.jpg", photo.Key);
+    }
+
+    [Fact]
+    public async Task GetPhotos_InvalidQuality_Returns400()
+    {
+        var factory = CreateFactory([]);
+
+        var response = await factory.CreateClient().GetAsync("/photos?quality=ultra");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ExportPhotos_StreamsValidZipOfFullObjects()
+    {
+        var payloadA = Encoding.UTF8.GetBytes("fake-jpeg-a");
+        var payloadB = Encoding.UTF8.GetBytes("fake-jpeg-b-longer");
+        string? capturedPrefix = null;
+
+        var factory = CreateFactory(
+            [
+                MakeItem("full/", isDir: true),
+                MakeItem("full/20261211_b.jpg"),
+                MakeItem("full/20261211_a.jpg"),
+            ],
+            objectPayloads: new Dictionary<string, byte[]>
+            {
+                ["full/20261211_a.jpg"] = payloadA,
+                ["full/20261211_b.jpg"] = payloadB,
+            },
+            onListObjects: args =>
+            {
+                capturedPrefix = (string?)typeof(ListObjectsArgs)
+                    .GetProperty("Prefix", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                    ?.GetValue(args);
+            });
+
+        var response = await factory.CreateClient().GetAsync("/photos/export");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("full/", capturedPrefix);
+        Assert.Equal("application/zip", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("attachment", response.Content.Headers.ContentDisposition?.DispositionType);
+        Assert.EndsWith(".zip", response.Content.Headers.ContentDisposition?.FileName?.Trim('"'));
+
+        var zipBytes = await response.Content.ReadAsByteArrayAsync();
+        using var zipStream = new MemoryStream(zipBytes);
+        using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read);
+
+        Assert.Equal(["20261211_a.jpg", "20261211_b.jpg"], archive.Entries.Select(e => e.FullName).ToList());
+
+        using var entryA = archive.GetEntry("20261211_a.jpg")!.Open();
+        using var msA = new MemoryStream();
+        await entryA.CopyToAsync(msA);
+        Assert.Equal(payloadA, msA.ToArray());
+
+        using var entryB = archive.GetEntry("20261211_b.jpg")!.Open();
+        using var msB = new MemoryStream();
+        await entryB.CopyToAsync(msB);
+        Assert.Equal(payloadB, msB.ToArray());
+    }
+
+    [Fact]
+    public async Task ExportPhotos_EmptyBucket_ReturnsValidEmptyZip()
+    {
+        var factory = CreateFactory([]);
+
+        var response = await factory.CreateClient().GetAsync("/photos/export");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/zip", response.Content.Headers.ContentType?.MediaType);
+
+        var zipBytes = await response.Content.ReadAsByteArrayAsync();
+        using var zipStream = new MemoryStream(zipBytes);
+        using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read);
+        Assert.Empty(archive.Entries);
+    }
+
+    [Fact]
+    public async Task ExportPhotos_WhenStorageUnavailable_Returns503()
+    {
+        var factory = CreateFactory(failStorage: true);
+
+        var response = await factory.CreateClient().GetAsync("/photos/export");
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
     }
