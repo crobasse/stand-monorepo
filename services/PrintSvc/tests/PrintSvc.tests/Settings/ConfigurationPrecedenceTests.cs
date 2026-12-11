@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using PrintSvc.Settings;
 
 namespace PrintSvc.tests.Settings;
@@ -36,6 +37,53 @@ public class ConfigurationPrecedenceTests
             Assert.Equal("local-host", config["Broker:Host"]);
             // Environment variable overrides appsettings.local.json
             Assert.Equal("env-secret-password", config["Broker:Password"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(envKey, previousEnv);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void HostCreateApplicationBuilder_AppSettingsLocalOverridesBaseJsonAndRespectsEnv()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"printsvc-hostcfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        const string envKey = "Broker__Password";
+        string? previousEnv = Environment.GetEnvironmentVariable(envKey);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "appsettings.json"), """
+                {
+                  "Broker": { "Host": "localhost", "Username": "", "Password": "" },
+                  "Storage": { "Endpoint": "localhost:9000", "AccessKey": "", "SecretKey": "" }
+                }
+                """);
+            File.WriteAllText(Path.Combine(tempDir, "appsettings.local.json"), """
+                {
+                  "Broker": { "Host": "rabbitmq.stand.local", "Username": "photostand", "Password": "local-password" },
+                  "Storage": { "Endpoint": "minio.stand.local:9000", "AccessKey": "photostand", "SecretKey": "local-secret" }
+                }
+                """);
+
+            Environment.SetEnvironmentVariable(envKey, "env-secret-password");
+
+            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+            {
+                ContentRootPath = tempDir
+            });
+
+            PrintSvcConfiguration.InsertLocalJsonBeforeOverrides(builder.Configuration);
+
+            // appsettings.local.json must override empty defaults in appsettings.json
+            Assert.Equal("rabbitmq.stand.local", builder.Configuration["Broker:Host"]);
+            Assert.Equal("photostand", builder.Configuration["Storage:AccessKey"]);
+            Assert.Equal("local-secret", builder.Configuration["Storage:SecretKey"]);
+            // Unprefixed environment variable still overrides appsettings.local.json
+            Assert.Equal("env-secret-password", builder.Configuration["Broker:Password"]);
         }
         finally
         {

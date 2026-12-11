@@ -86,18 +86,34 @@ internal static class PrintSvcConfiguration
         };
         localSource.ResolveFileProvider();
 
-        // Place right after the last JsonConfigurationSource (appsettings*.json) and before env/CLI overrides
-        int insertIndex = 0;
+        // Place right after the last JsonConfigurationSource (appsettings*.json) so
+        // appsettings.local.json overrides appsettings.json even when Host.CreateApplicationBuilder
+        // registers a prefixed DOTNET_ EnvironmentVariablesConfigurationSource earlier in Sources.
+        int lastJsonIndex = -1;
         for (int i = 0; i < configuration.Sources.Count; i++)
         {
-            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource)
-            {
-                insertIndex = i;
-                break;
-            }
             if (configuration.Sources[i] is JsonConfigurationSource)
             {
-                insertIndex = i + 1;
+                lastJsonIndex = i;
+            }
+        }
+
+        int insertIndex;
+        if (lastJsonIndex >= 0)
+        {
+            insertIndex = lastJsonIndex + 1;
+        }
+        else
+        {
+            insertIndex = configuration.Sources.Count;
+            for (int i = 0; i < configuration.Sources.Count; i++)
+            {
+                if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource env
+                    && string.IsNullOrEmpty(env.Prefix))
+                {
+                    insertIndex = i;
+                    break;
+                }
             }
         }
 
