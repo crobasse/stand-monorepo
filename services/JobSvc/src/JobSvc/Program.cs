@@ -140,6 +140,7 @@ builder.Services.AddSingleton<IObjectOperations>(sp =>
         .WithTimeout(opts.RequestTimeoutSeconds * 1000)
         .Build();
 });
+builder.Services.AddSingleton<IPresignedUrlGenerator, MinioPresignedUrlGenerator>();
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
@@ -383,9 +384,9 @@ app.MapGet("/jobs", async (
 
 app.MapGet("/jobs/{jobId:guid}", async (
     Guid jobId,
+    HttpContext httpContext,
     JobDbContext db,
-    IObjectOperations objects,
-    IOptions<MinioOptions> minioOptions,
+    IPresignedUrlGenerator presignedUrls,
     ILogger<Program> logger,
     CancellationToken ct) =>
 {
@@ -397,28 +398,19 @@ app.MapGet("/jobs/{jobId:guid}", async (
     if (job is null)
         return Results.NotFound();
 
-    var opts = minioOptions.Value;
     var orderedPhotos = job.Photos.OrderBy(p => p.Order).ToList();
 
     try
     {
         var photos = await Task.WhenAll(orderedPhotos.Select(async p =>
         {
-            var presignArgs = new PresignedGetObjectArgs()
-                .WithBucket(opts.Bucket)
-                .WithObject(p.PhotoStorageKey)
-                .WithExpiry(opts.PresignedUrlExpirySeconds);
-            var url = await objects.PresignedGetObjectAsync(presignArgs);
+            var url = await presignedUrls.GetPresignedUrlAsync(p.PhotoStorageKey, httpContext.Request);
 
             string? thumbnailUrl = null;
             string? thumbKey = JobRequestValidator.ToThumbnailKey(p.PhotoStorageKey);
             if (thumbKey is not null)
             {
-                var thumbArgs = new PresignedGetObjectArgs()
-                    .WithBucket(opts.Bucket)
-                    .WithObject(thumbKey)
-                    .WithExpiry(opts.PresignedUrlExpirySeconds);
-                thumbnailUrl = await objects.PresignedGetObjectAsync(thumbArgs);
+                thumbnailUrl = await presignedUrls.GetPresignedUrlAsync(thumbKey, httpContext.Request);
             }
 
             return new JobPhotoDto(p.PhotoStorageKey, p.Copies, url, thumbnailUrl);
@@ -480,8 +472,9 @@ app.MapGet("/photos", async (
     [FromQuery] int? limit,
     [FromQuery] int? offset,
     [FromQuery] string? quality,
+    HttpContext httpContext,
     IBucketOperations bucket,
-    IObjectOperations objects,
+    IPresignedUrlGenerator presignedUrls,
     IOptions<MinioOptions> minioOptions,
     ILogger<Program> logger,
     CancellationToken ct) =>
@@ -529,11 +522,7 @@ app.MapGet("/photos", async (
 
         var photos = await Task.WhenAll(page.Select(async key =>
         {
-            var presignArgs = new PresignedGetObjectArgs()
-                .WithBucket(opts.Bucket)
-                .WithObject(key)
-                .WithExpiry(opts.PresignedUrlExpirySeconds);
-            var url = await objects.PresignedGetObjectAsync(presignArgs);
+            var url = await presignedUrls.GetPresignedUrlAsync(key, httpContext.Request);
             return new PhotoEntry(key, url);
         }));
 

@@ -14,6 +14,13 @@ public class MinioOptions
 
     public bool? PublicUseSSL { get; set; }
 
+    /// <summary>
+    /// When true (e.g. behind Caddy reverse-proxy), presigned URLs are signed against the
+    /// incoming HTTP request Host (and X-Forwarded-Proto) so both local kiosk clients
+    /// (localhost) and remote LAN tablets (LAN IP / mDNS hostname) can load photos seamlessly.
+    /// </summary>
+    public bool UseRequestHost { get; set; }
+
     public string Region { get; set; } = "us-east-1";
 
     [Required]

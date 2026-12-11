@@ -38,13 +38,13 @@
         }
     }
 
-    # S3 presigned photo downloads ONLY (read-only GET/HEAD, preserve Host for SigV4)
+    # S3 presigned photo downloads ONLY (read-only GET/HEAD, preserve Host[:port] for SigV4)
     @s3_bucket path /{$S3_BUCKET:photostand}/*
     handle @s3_bucket {
         @s3_forbidden not method GET HEAD
         respond @s3_forbidden "Method Not Allowed" 405
         reverse_proxy minio:9000 {
-            header_up Host {http.request.host}
+            header_up Host {http.request.hostport}
         }
     }
 
