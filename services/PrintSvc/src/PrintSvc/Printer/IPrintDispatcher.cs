@@ -37,6 +37,10 @@ public sealed class UnsupportedOsPrintDispatcher : IPrintDispatcher
 
 public sealed class UnsupportedOsPrintQueueTracker : IPrintQueueTracker
 {
-    public Task WaitForCompletionAsync(string documentName, CancellationToken ct = default) =>
+    public Task WaitForCompletionAsync(
+        string documentName,
+        int copies = 1,
+        TimeSpan elapsedSinceDispatch = default,
+        CancellationToken ct = default) =>
         throw new PlatformNotSupportedException("Windows print spooler tracking requires Windows (or the print-vm Docker profile on Linux).");
 }

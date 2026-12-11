@@ -17,6 +17,7 @@ STORAGE_USE_SSL="${PRINT_STORAGE_USE_SSL:-false}"
 PRINTER_NAME="${PRINTER_NAME:-}"
 PAPER_WIDTH="${PAPER_WIDTH_INCHES:-6.0}"
 PAPER_HEIGHT="${PAPER_HEIGHT_INCHES:-4.0}"
+MIN_PRINT_SECONDS="${PRINT_MIN_SECONDS_PER_COPY:-12}"
 
 # Fail fast if credentials are missing — never fall back to insecure defaults
 if [ -z "$BROKER_PASS" ]; then
@@ -54,6 +55,13 @@ if ! is_number "$PAPER_WIDTH" || ! is_number "$PAPER_HEIGHT"; then
   exit 1
 fi
 
+case "$MIN_PRINT_SECONDS" in
+  ''|*[!0-9]*)
+    echo "ERROR: PRINT_MIN_SECONDS_PER_COPY must be a non-negative integer (got '$MIN_PRINT_SECONDS')." >&2
+    exit 1
+    ;;
+esac
+
 # Clean destination directory (including dotfiles) and copy freshly built Windows binaries
 find "$OUT_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 cp -a /dist/. "$OUT_DIR/"
@@ -73,6 +81,7 @@ jq -n \
   --arg printerName "$PRINTER_NAME" \
   --argjson paperWidth "$PAPER_WIDTH" \
   --argjson paperHeight "$PAPER_HEIGHT" \
+  --argjson minPrintSeconds "$MIN_PRINT_SECONDS" \
   '{
     Broker: {
       Host: $brokerHost,
@@ -97,7 +106,8 @@ jq -n \
       PrinterName: $printerName,
       PaperWidthInches: $paperWidth,
       PaperHeightInches: $paperHeight,
-      JobTimeoutSeconds: 180
+      JobTimeoutSeconds: 180,
+      MinPrintSecondsPerCopy: $minPrintSeconds
     }
   }' > "$OUT_DIR/appsettings.local.json"
 

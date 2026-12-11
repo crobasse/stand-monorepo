@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
@@ -549,6 +550,7 @@ public class Worker : BackgroundService
             jobId,
             string.IsNullOrWhiteSpace(_printing.PrinterName) ? "(default)" : _printing.PrinterName);
 
+        var dispatchWatch = Stopwatch.StartNew();
         string documentName = _printDispatcher.Print(
             new FileInfo(downloadedPhotoPath),
             _printing.PrinterName,
@@ -556,6 +558,6 @@ public class Worker : BackgroundService
             _printing.PaperWidthInches,
             _printing.PaperHeightInches);
 
-        await _printQueueTracker.WaitForCompletionAsync(documentName, ct);
+        await _printQueueTracker.WaitForCompletionAsync(documentName, photo.Copies, dispatchWatch.Elapsed, ct);
     }
 }

@@ -424,6 +424,7 @@ services:
       PRINTER_NAME: "${PRINTER_NAME:-}"
       PAPER_WIDTH_INCHES: "${PAPER_WIDTH_INCHES:-6.0}"
       PAPER_HEIGHT_INCHES: "${PAPER_HEIGHT_INCHES:-4.0}"
+      PRINT_MIN_SECONDS_PER_COPY: "${PRINT_MIN_SECONDS_PER_COPY:-12}"
     volumes:
       - print_svc_dist:/out
     mem_limit: 2g

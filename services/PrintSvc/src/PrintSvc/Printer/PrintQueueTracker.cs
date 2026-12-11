@@ -15,6 +15,15 @@ public enum SpoolerJobKind
 
 public readonly record struct SpoolerJobEvaluation(SpoolerJobKind Kind, string? Reason = null);
 
+public enum PrinterStateKind
+{
+    Idle,
+    Busy,
+    Faulted
+}
+
+public readonly record struct PrinterStateEvaluation(PrinterStateKind Kind, string? Reason = null);
+
 public static class SpoolerStatusEvaluator
 {
     // Win32 Win32_PrintJob StatusMask bit flags
@@ -78,6 +87,49 @@ public static class SpoolerStatusEvaluator
 
         return new(SpoolerJobKind.Running);
     }
+
+    internal static PrinterStateEvaluation EvaluatePrinter(
+        ushort printerStatus,
+        ushort extendedPrinterStatus,
+        ushort detectedErrorState,
+        bool workOffline)
+    {
+        if (workOffline)
+            return new(PrinterStateKind.Faulted, "Printer is offline.");
+
+        switch (detectedErrorState)
+        {
+            case 4:
+                return new(PrinterStateKind.Faulted, "Printer is out of paper.");
+            case 6:
+                return new(PrinterStateKind.Faulted, "Printer is out of ink/toner.");
+            case 7:
+                return new(PrinterStateKind.Faulted, "Printer cover or door is open.");
+            case 8:
+                return new(PrinterStateKind.Faulted, "Printer has a paper jam.");
+            case 9:
+                return new(PrinterStateKind.Faulted, "Printer is offline.");
+            case 10:
+                return new(PrinterStateKind.Faulted, "Printer requires service.");
+            case 11:
+                return new(PrinterStateKind.Faulted, "Printer output tray is full.");
+        }
+
+        if (printerStatus == 7 || extendedPrinterStatus == 7)
+            return new(PrinterStateKind.Faulted, "Printer is offline.");
+
+        if (extendedPrinterStatus == 9)
+            return new(PrinterStateKind.Faulted, "Printer reported a hardware error.");
+
+        // 4=Printing, 5=Warmup; Extended: 10=Busy, 13=Processing, 14=Initialization, 17=I/O Active
+        if (printerStatus is 4 or 5
+            || extendedPrinterStatus is 4 or 5 or 10 or 13 or 14 or 17)
+        {
+            return new(PrinterStateKind.Busy);
+        }
+
+        return new(PrinterStateKind.Idle);
+    }
 }
 
 [SupportedOSPlatform("windows")]
@@ -92,53 +144,86 @@ public class PrintQueueTracker : IPrintQueueTracker
         _logger = logger;
     }
 
-    public async Task WaitForCompletionAsync(string documentName, CancellationToken ct = default)
+    public async Task WaitForCompletionAsync(
+        string documentName,
+        int copies = 1,
+        TimeSpan elapsedSinceDispatch = default,
+        CancellationToken ct = default)
     {
         string escapedName = SpoolerStatusEvaluator.EscapeWqlString(documentName);
-        TimeSpan timeout = TimeSpan.FromSeconds(Math.Max(10, _printing.JobTimeoutSeconds));
+        int effectiveCopies = Math.Max(1, copies);
+        TimeSpan minDuration = TimeSpan.FromSeconds(Math.Max(0, _printing.MinPrintSecondsPerCopy) * effectiveCopies);
+        TimeSpan timeout = TimeSpan.FromSeconds(Math.Max(Math.Max(10, _printing.JobTimeoutSeconds), (int)minDuration.TotalSeconds + 60));
         int pollMs = Math.Clamp(_printing.SpoolerPollIntervalMs, 100, 10_000);
+        string? targetPrinter = PrintTools.ResolveEffectivePrinterName(_printing.PrinterName);
 
         _logger.LogDebug(
-            "Waiting for print job '{DocumentName}' to complete (timeout={TimeoutSeconds}s).",
+            "Waiting for print job '{DocumentName}' on '{Printer}' (copies={Copies}, minDuration={MinDurationSeconds}s, timeout={TimeoutSeconds}s).",
             documentName,
+            targetPrinter ?? "(default)",
+            effectiveCopies,
+            minDuration.TotalSeconds,
             timeout.TotalSeconds);
 
         var stopwatch = Stopwatch.StartNew();
         bool wasDeleting = false;
+        bool spoolerDrained = false;
 
         while (!ct.IsCancellationRequested)
         {
-            using var searcher = new ManagementObjectSearcher(
-                $"SELECT JobStatus, StatusMask FROM Win32_PrintJob WHERE Document = '{escapedName}'");
-            using ManagementObjectCollection jobs = searcher.Get();
-
-            if (jobs.Count == 0)
+            if (!spoolerDrained)
             {
-                if (wasDeleting)
-                {
-                    throw new InvalidOperationException(
-                        $"Print job '{documentName}' was cancelled in the Windows spooler.");
-                }
+                using var searcher = new ManagementObjectSearcher(
+                    $"SELECT JobStatus, StatusMask FROM Win32_PrintJob WHERE Document = '{escapedName}'");
+                using ManagementObjectCollection jobs = searcher.Get();
 
-                _logger.LogDebug("Print job '{DocumentName}' left the queue after {ElapsedMs}ms.",
-                    documentName, stopwatch.ElapsedMilliseconds);
-                return;
+                if (jobs.Count == 0)
+                {
+                    if (wasDeleting)
+                    {
+                        throw new InvalidOperationException(
+                            $"Print job '{documentName}' was cancelled in the Windows spooler.");
+                    }
+
+                    spoolerDrained = true;
+                    _logger.LogDebug("Print job '{DocumentName}' left Windows spooler after {ElapsedMs}ms.",
+                        documentName, (elapsedSinceDispatch + stopwatch.Elapsed).TotalMilliseconds);
+                }
+                else
+                {
+                    foreach (ManagementBaseObject jobObj in jobs)
+                    {
+                        string? jobStatus = jobObj["JobStatus"] as string;
+                        uint statusMask = jobObj["StatusMask"] is null ? 0u : Convert.ToUInt32(jobObj["StatusMask"]);
+
+                        SpoolerJobEvaluation eval = SpoolerStatusEvaluator.Evaluate(jobStatus, statusMask);
+                        if (eval.Kind == SpoolerJobKind.Faulted)
+                        {
+                            throw new InvalidOperationException(eval.Reason ?? "Print job failed in Windows spooler.");
+                        }
+
+                        if (eval.Kind == SpoolerJobKind.Deleting)
+                        {
+                            wasDeleting = true;
+                        }
+                    }
+                }
             }
 
-            foreach (ManagementBaseObject jobObj in jobs)
+            if (spoolerDrained)
             {
-                string? jobStatus = jobObj["JobStatus"] as string;
-                uint statusMask = jobObj["StatusMask"] is null ? 0u : Convert.ToUInt32(jobObj["StatusMask"]);
-
-                SpoolerJobEvaluation eval = SpoolerStatusEvaluator.Evaluate(jobStatus, statusMask);
-                if (eval.Kind == SpoolerJobKind.Faulted)
+                PrinterStateEvaluation printerState = QueryPrinterState(targetPrinter);
+                if (printerState.Kind == PrinterStateKind.Faulted)
                 {
-                    throw new InvalidOperationException(eval.Reason ?? "Print job failed in Windows spooler.");
+                    throw new InvalidOperationException(printerState.Reason ?? "Printer reported an error.");
                 }
 
-                if (eval.Kind == SpoolerJobKind.Deleting)
+                TimeSpan totalElapsed = elapsedSinceDispatch + stopwatch.Elapsed;
+                if (printerState.Kind == PrinterStateKind.Idle && totalElapsed >= minDuration)
                 {
-                    wasDeleting = true;
+                    _logger.LogDebug("Print job '{DocumentName}' completed after {ElapsedMs}ms.",
+                        documentName, totalElapsed.TotalMilliseconds);
+                    return;
                 }
             }
 
@@ -152,5 +237,35 @@ public class PrintQueueTracker : IPrintQueueTracker
         }
 
         ct.ThrowIfCancellationRequested();
+    }
+
+    private PrinterStateEvaluation QueryPrinterState(string? targetPrinter)
+    {
+        try
+        {
+            string query = !string.IsNullOrWhiteSpace(targetPrinter)
+                ? $"SELECT PrinterStatus, ExtendedPrinterStatus, DetectedErrorState, WorkOffline FROM Win32_Printer WHERE Name = '{SpoolerStatusEvaluator.EscapeWqlString(targetPrinter)}'"
+                : "SELECT PrinterStatus, ExtendedPrinterStatus, DetectedErrorState, WorkOffline FROM Win32_Printer WHERE Default = TRUE";
+
+            using var searcher = new ManagementObjectSearcher(query);
+            using ManagementObjectCollection printers = searcher.Get();
+
+            foreach (ManagementBaseObject printer in printers)
+            {
+                ushort printerStatus = printer["PrinterStatus"] is null ? (ushort)0 : Convert.ToUInt16(printer["PrinterStatus"]);
+                ushort extendedStatus = printer["ExtendedPrinterStatus"] is null ? (ushort)0 : Convert.ToUInt16(printer["ExtendedPrinterStatus"]);
+                ushort errorState = printer["DetectedErrorState"] is null ? (ushort)0 : Convert.ToUInt16(printer["DetectedErrorState"]);
+                bool workOffline = printer["WorkOffline"] is bool b && b;
+
+                return SpoolerStatusEvaluator.EvaluatePrinter(printerStatus, extendedStatus, errorState, workOffline);
+            }
+        }
+        catch (ManagementException ex)
+        {
+            _logger.LogWarning(ex, "Unable to query Win32_Printer status for '{Printer}'; relying on spooler and min duration.",
+                targetPrinter ?? "(default)");
+        }
+
+        return new(PrinterStateKind.Idle);
     }
 }

@@ -394,7 +394,7 @@ public class WorkerTests
     {
         var mockTracker = new Mock<IPrintQueueTracker>();
         mockTracker
-            .Setup(t => t.WaitForCompletionAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Setup(t => t.WaitForCompletionAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
 
         return new Worker(

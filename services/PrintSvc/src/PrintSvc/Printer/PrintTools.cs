@@ -5,7 +5,7 @@ using System.Runtime.Versioning;
 namespace PrintSvc.Printer;
 
 [SupportedOSPlatform("windows")]
-public static class PrintTools
+public static partial class PrintTools
 {
     public static string Print(
         this FileInfo value,
@@ -31,10 +31,11 @@ public static class PrintTools
 
         short requestedCopies = (short)copies;
 
-        using PrintDocument document = CreatePrintDocument(printerName, requestedCopies, paperWidthInches, paperHeightInches);
+        string? effectivePrinterName = ResolveEffectivePrinterName(printerName);
+        using PrintDocument document = CreatePrintDocument(effectivePrinterName, requestedCopies, paperWidthInches, paperHeightInches);
         if (!document.PrinterSettings.IsValid)
         {
-            string target = string.IsNullOrWhiteSpace(printerName) ? "(default printer)" : printerName;
+            string target = string.IsNullOrWhiteSpace(effectivePrinterName) ? "(default printer)" : effectivePrinterName;
             throw new InvalidOperationException($"Printer '{target}' is not valid or not available.");
         }
 
@@ -95,6 +96,67 @@ public static class PrintTools
 
         return document;
     }
+
+    internal static string? ResolveEffectivePrinterName(string? configuredPrinterName)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPrinterName))
+        {
+            return configuredPrinterName.Trim();
+        }
+
+        var defaultSettings = new PrinterSettings();
+        var installed = new List<string>();
+        foreach (string name in PrinterSettings.InstalledPrinters)
+        {
+            installed.Add(name);
+        }
+
+        return PrinterNameResolver.Resolve(
+            configuredPrinterName,
+            defaultSettings.PrinterName,
+            defaultSettings.IsValid,
+            installed);
+    }
+}
+
+internal static class PrinterNameResolver
+{
+    internal static string? Resolve(
+        string? configuredPrinterName,
+        string? defaultPrinterName,
+        bool defaultPrinterIsValid,
+        IEnumerable<string> installedPrinters)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPrinterName))
+        {
+            return configuredPrinterName.Trim();
+        }
+
+        if (defaultPrinterIsValid
+            && !string.IsNullOrWhiteSpace(defaultPrinterName)
+            && !IsVirtualPrinter(defaultPrinterName))
+        {
+            return defaultPrinterName;
+        }
+
+        // Under Windows LocalSystem (Session 0), HKCU has no user default printer or falls back
+        // to Microsoft Print to PDF. Automatically select the first physical installed printer.
+        string? physical = installedPrinters.FirstOrDefault(p =>
+            !string.IsNullOrWhiteSpace(p) && !IsVirtualPrinter(p));
+
+        return physical ?? (defaultPrinterIsValid ? defaultPrinterName : null);
+    }
+
+    internal static bool IsVirtualPrinter(string printerName) =>
+        printerName.Contains("Microsoft Print to PDF", StringComparison.OrdinalIgnoreCase)
+        || printerName.Contains("Microsoft XPS", StringComparison.OrdinalIgnoreCase)
+        || printerName.Equals("Fax", StringComparison.OrdinalIgnoreCase)
+        || printerName.Contains("OneNote", StringComparison.OrdinalIgnoreCase);
+}
+
+[SupportedOSPlatform("windows")]
+public static partial class PrintTools
+{
 
     internal static (float Width, float Height) GetOrientedPaperSize(Size imageSize, float paperWidthInches, float paperHeightInches)
     {

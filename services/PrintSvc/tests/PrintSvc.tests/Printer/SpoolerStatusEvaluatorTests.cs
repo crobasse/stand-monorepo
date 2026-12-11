@@ -49,4 +49,66 @@ public class SpoolerStatusEvaluatorTests
 
         Assert.Equal(expectedKind, eval.Kind);
     }
+
+    [Theory]
+    [InlineData(4, 0, 0, false, PrinterStateKind.Busy)]
+    [InlineData(5, 0, 0, false, PrinterStateKind.Busy)]
+    [InlineData(3, 10, 0, false, PrinterStateKind.Busy)]
+    [InlineData(3, 13, 0, false, PrinterStateKind.Busy)]
+    [InlineData(3, 17, 0, false, PrinterStateKind.Busy)]
+    [InlineData(3, 3, 2, false, PrinterStateKind.Idle)]
+    [InlineData(3, 3, 3, false, PrinterStateKind.Idle)] // Low Paper warning is not fatal
+    [InlineData(3, 3, 0, false, PrinterStateKind.Idle)] // Unknown error state is not fatal
+    [InlineData(3, 3, 4, false, PrinterStateKind.Faulted)] // No Paper
+    [InlineData(3, 3, 8, false, PrinterStateKind.Faulted)] // Jammed
+    [InlineData(7, 0, 0, false, PrinterStateKind.Faulted)] // Offline
+    [InlineData(3, 3, 0, true, PrinterStateKind.Faulted)] // WorkOffline
+    public void EvaluatePrinter_ClassifiesBusyIdleAndFaultStates(
+        ushort printerStatus,
+        ushort extendedPrinterStatus,
+        ushort detectedErrorState,
+        bool workOffline,
+        PrinterStateKind expectedKind)
+    {
+        PrinterStateEvaluation eval = SpoolerStatusEvaluator.EvaluatePrinter(
+            printerStatus, extendedPrinterStatus, detectedErrorState, workOffline);
+
+        Assert.Equal(expectedKind, eval.Kind);
+    }
+
+    [Fact]
+    public void PrinterNameResolver_UsesConfiguredPrinterWhenProvided()
+    {
+        string? resolved = PrinterNameResolver.Resolve(
+            "Microsoft Print to PDF",
+            "Frontier-S DX100",
+            defaultPrinterIsValid: true,
+            ["Microsoft Print to PDF", "Frontier-S DX100"]);
+
+        Assert.Equal("Microsoft Print to PDF", resolved);
+    }
+
+    [Fact]
+    public void PrinterNameResolver_SkipsVirtualPrintersWhenRunningAsLocalSystem()
+    {
+        string? resolved = PrinterNameResolver.Resolve(
+            "",
+            "Microsoft Print to PDF",
+            defaultPrinterIsValid: true,
+            ["Fax", "Microsoft Print to PDF", "Microsoft XPS Document Writer", "FUJIFILM Frontier-S DX100"]);
+
+        Assert.Equal("FUJIFILM Frontier-S DX100", resolved);
+    }
+
+    [Fact]
+    public void PrinterNameResolver_PicksPhysicalPrinterWhenNoDefaultIsSet()
+    {
+        string? resolved = PrinterNameResolver.Resolve(
+            null,
+            null,
+            defaultPrinterIsValid: false,
+            ["Microsoft Print to PDF", "FUJIFILM Frontier-S DX100"]);
+
+        Assert.Equal("FUJIFILM Frontier-S DX100", resolved);
+    }
 }
