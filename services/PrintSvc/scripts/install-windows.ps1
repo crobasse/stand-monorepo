@@ -91,12 +91,12 @@ if ($ForceConfig -or -not (Test-Path $LocalConfigPath)) {
 $ExePath = Join-Path $InstallDir "PrintSvc.exe"
 if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
     Write-Host "Creating Windows service $ServiceName..."
-    & sc.exe create $ServiceName "binPath= `"$ExePath`"" start= auto | Out-Null
+    & sc.exe create $ServiceName binPath= "$ExePath" start= auto depend= Spooler | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
     & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed with exit code $LASTEXITCODE" }
 } else {
-    & sc.exe config $ServiceName "binPath= `"$ExePath`"" start= auto | Out-Null
+    & sc.exe config $ServiceName binPath= "$ExePath" start= auto depend= Spooler | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
 }
 

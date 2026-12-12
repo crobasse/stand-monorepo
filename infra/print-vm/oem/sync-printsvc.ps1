@@ -49,12 +49,12 @@ try {
 
     if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
         Write-Host "Creating Windows service $ServiceName..."
-        & sc.exe create $ServiceName "binPath= `"$ExePath`"" start= auto depend= Spooler | Out-Null
+        & sc.exe create $ServiceName binPath= "$ExePath" start= auto depend= Spooler | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "sc.exe create failed with exit code $LASTEXITCODE"
         }
     } else {
-        & sc.exe config $ServiceName "binPath= `"$ExePath`"" start= auto depend= Spooler | Out-Null
+        & sc.exe config $ServiceName binPath= "$ExePath" start= auto depend= Spooler | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "sc.exe config failed with exit code $LASTEXITCODE"
         }
