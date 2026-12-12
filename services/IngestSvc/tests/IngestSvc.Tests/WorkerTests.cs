@@ -403,15 +403,69 @@ public class WorkerTests
         }
     }
 
+    [Fact]
+    public async Task Worker_PeriodicSweep_DetectsNewFileWithoutFileSystemWatcherEvents()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var watchDir = Path.Combine(tempDir, "watch");
+        var decoyDir = Path.Combine(tempDir, "decoy");
+        var processedDir = Path.Combine(tempDir, "processed");
+        var failedDir = Path.Combine(tempDir, "failed");
+        Directory.CreateDirectory(watchDir);
+        Directory.CreateDirectory(decoyDir);
+        Directory.CreateDirectory(processedDir);
+        Directory.CreateDirectory(failedDir);
+
+        var uploaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uploaderMock = new Mock<IPhotoUploader>();
+        uploaderMock.Setup(u => u.UploadAsync(It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback(() => uploaded.TrySetResult())
+            .Returns(Task.CompletedTask);
+
+        // Point FileSystemWatcher at an isolated empty folder to simulate Docker Desktop (Windows/macOS)
+        // bind mounts where Linux inotify never emits events for host-created files.
+        var worker = CreateWorker(
+            watchDir,
+            processedDir,
+            failedDir,
+            uploaderMock.Object,
+            sweepIntervalMs: 250,
+            watcherPathOverride: decoyDir);
+
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            var lateFile = Path.Combine(watchDir, "windows-host-drop.jpg");
+            await File.WriteAllBytesAsync(lateFile, MakeValidJpegBytes());
+
+            var completed = await Task.WhenAny(uploaded.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(uploaded.Task, completed);
+
+            var moveDeadline = DateTime.UtcNow.AddSeconds(2);
+            while (!File.Exists(Path.Combine(processedDir, "windows-host-drop.jpg")) && DateTime.UtcNow < moveDeadline)
+                await Task.Delay(50);
+
+            Assert.True(File.Exists(Path.Combine(processedDir, "windows-host-drop.jpg")));
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
     private static Worker CreateWorker(
         string watchDir,
         string processedDir,
         string failedDir,
         IPhotoUploader uploader,
-        long maxFileSizeBytes = 50L * 1024 * 1024)
+        long maxFileSizeBytes = 50L * 1024 * 1024,
+        int sweepIntervalMs = 1500,
+        string? watcherPathOverride = null)
     {
         var factoryMock = new Mock<IFileSystemWatcherFactory>();
-        factoryMock.Setup(f => f.Create(It.IsAny<string>())).Returns(() => new FileSystemWatcher(watchDir));
+        factoryMock.Setup(f => f.Create(It.IsAny<string>()))
+            .Returns(() => new FileSystemWatcher(watcherPathOverride ?? watchDir));
 
         var namerMock = new Mock<IPhotoNamer>();
         namerMock.Setup(n => n.Generate()).Returns(() => $"stand-a-{Guid.NewGuid()}.jpg");
@@ -428,7 +482,8 @@ public class WorkerTests
                 ProcessedPath = processedDir,
                 FailedPath = failedDir,
                 MaxConcurrency = 4,
-                MaxFileSizeBytes = maxFileSizeBytes
+                MaxFileSizeBytes = maxFileSizeBytes,
+                SweepIntervalMs = sweepIntervalMs
             }),
             factoryMock.Object,
             namerMock.Object,

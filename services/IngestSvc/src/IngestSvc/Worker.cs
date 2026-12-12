@@ -89,11 +89,12 @@ public partial class Worker : BackgroundService
 
         LogWatching(_logger, _options.Value.Path);
 
+        var sweepInterval = TimeSpan.FromMilliseconds(Math.Clamp(_options.Value.SweepIntervalMs, 250, 300_000));
         var sweepTask = Task.Run(async () =>
         {
             try
             {
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+                using var timer = new PeriodicTimer(sweepInterval);
                 SweepDirectory();
 
                 while (await timer.WaitForNextTickAsync(stoppingToken))

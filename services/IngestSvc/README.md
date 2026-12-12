@@ -19,7 +19,8 @@ Create `appsettings.local.json` (gitignored, loaded before environment variables
     "ProcessedPath": "/data/processed",
     "FailedPath": "/data/failed",
     "MaxConcurrency": 4,
-    "MaxFileSizeBytes": 52428800
+    "MaxFileSizeBytes": 52428800,
+    "SweepIntervalMs": 1500
   },
   "Resize": {
     "MaxWidth": 800,
