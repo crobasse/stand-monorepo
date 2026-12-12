@@ -29,7 +29,7 @@ flowchart LR
 
 Dès qu'un fichier `.jpg` ou `.jpeg` apparaît dans le dossier surveillé (`infra/volumes/capture/<STAND_ID>/watch/`), `IngestSvc` le traite automatiquement en arrière-plan :
 
-- **Détection temps réel & reprise au démarrage** : surveillance via `FileSystemWatcher` (créations et renommages atomiques) + scan complet du dossier `watch/` au lancement pour ne perdre aucune photo en cas de redémarrage.
+- **Détection temps réel & reprise au démarrage** : surveillance via `FileSystemWatcher` (créations et renommages atomiques) + scan complet du dossier `watch/` au lancement et toutes les `SweepIntervalMs` ms (1 500 ms par défaut, utile sous Docker Desktop Windows/macOS sans `inotify`).
 - **Validation stricte** : attente de fin d'écriture (fichier non verrouillé et non vide), vérification des *magic bytes* JPEG (`FF D8 FF`) et de la taille maximale (50 Mo par défaut) ; les fichiers corrompus ou invalides sont isolés dans `failed/`.
 - **Auto-orientation EXIF** : redressement automatique des photos prises en portrait/paysage.
 - **Double Watermark HD** : incrustation de 2 logos PNG (ex. bas-gauche `IONIS.png`, bas-droite `Ephemere_Logo_Blanc.png`) mis en cache en mémoire, dimensionnés de façon relative comme le logiciel [watermarker](https://github.com/Association-Ephemere/watermarker) (`ScaleRatio` 0.09, `MarginRatioX/Y` 0.02, référence `√(largeur × hauteur)` de la photo ; mode pixels hérité avec `ScaleRatio=0` + `PaddingX/Y`, `HeightPx`) ; encodage JPEG HD qualité `92`.
